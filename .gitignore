@@ -1,0 +1,6 @@
+# Keep exported API graphs, local results, weights, caches and media out of Git.
+/*
+!/.gitignore
+!/*.py
+!/README.md
+!/METHODS.md
