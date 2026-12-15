@@ -99,6 +99,7 @@ python compare.py run-a run-c
 | Turbo 模型继续减步时构图或文字变差 | [保留蒸馏轨迹上的关键采样点](METHODS.md#schedules) |
 | 模型和 LoRA 经常在内存、显存之间搬运 | [先合并，再按层量化](METHODS.md#weights) |
 | 同一指令反复换种子 | [复用文本、编辑前缀或已载入的权重](METHODS.md#reuse) |
+| MOSS 或 Qwen 出图后想保留当前种子继续计算 | [先预览，选中后继续算](METHODS.md#preview) |
 | H3 视频耗时集中在中间层 | [稀疏注意力与跨步残差](METHODS.md#h3) |
 | 采样已很快，解码仍然慢或显存紧张 | [单帧解码与分块](METHODS.md#decode) |
 

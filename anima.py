@@ -1,11 +1,11 @@
-"""Reduced Euler schedules calibrated on 10-step Anima Turbo v1.1, shift 3."""
+"""Reduced Euler schedules for 10-step Anima Turbo, shift 3."""
 import logging
 from functools import partial
 
 import torch
 import comfy.ops
 import comfy.samplers
-from comfy.k_diffusion.sampling import sample_euler
+from comfy.k_diffusion.sampling import sample_euler, to_d
 from comfy_api.latest import io
 from comfy_extras.nodes_custom_sampler import SamplerCustom
 
@@ -19,6 +19,12 @@ GRIDS = {
     8: [0, 1, 2, 3, 4, 5, 7, 9, 10],
     9: [0, 1, 2, 3, 4, 5, 6, 8, 9, 10],
     10: list(range(11)),
+}
+
+# Last two noise levels and terminal velocity correction, fitted to v1.2's eight-step path.
+REFINED = {
+    6: (0.78, 0.38, 0.29),
+    7: (0.70, 0.30, 0.21),
 }
 
 
@@ -83,7 +89,7 @@ def _late_fusion(model):
     return patched
 
 
-def _sample(model, x, sigmas, extra_args, callback, disable, protect):
+def _sample(model, x, sigmas, extra_args, callback, disable, protect, correction=0.):
     # One Euler evaluation per interval. Keep the flag local to this sampler call.
     step = 0
 
@@ -98,7 +104,25 @@ def _sample(model, x, sigmas, extra_args, callback, disable, protect):
         step += 1
         return model(latent, sigma, **kwargs)
 
-    return sample_euler(predict, x, sigmas, extra_args=extra_args, callback=callback, disable=disable)
+    if not correction:
+        return sample_euler(predict, x, sigmas, extra_args=extra_args, callback=callback, disable=disable)
+
+    # Extrapolate only the final velocity. Reuse the preceding evaluation, with
+    # no extra denoiser pass and no state shared between prompts.
+    ones = x.new_ones([x.shape[0]])
+    previous = None
+    for i, sigma in enumerate(sigmas[:-1]):
+        denoised = predict(x, sigma * ones, **extra_args)
+        velocity = to_d(x, sigma, denoised)
+        if i == len(sigmas) - 2:
+            velocity = torch.lerp(velocity, previous, -correction)
+        updated = x + velocity * (sigmas[i+1] - sigma)
+        if callback is not None:
+            preview = updated if i == len(sigmas) - 2 else denoised
+            callback(dict(x=x, i=i, sigma=sigma, sigma_hat=sigma, denoised=preview))
+        previous = velocity
+        x = updated
+    return x
 
 
 class FinbackAnimaSampler(io.ComfyNode):
@@ -120,12 +144,14 @@ class FinbackAnimaSampler(io.ComfyNode):
                              tooltip="auto 前几步优先使用 Flash 或 PyTorch。后段融合也在保护期结束时启用。"),
                 io.Boolean.Input("fuse", optional=True, default=False,
                                  tooltip="后段使用融合 AdaLN 和近似 GELU。适用于自带的 INT8 ConvRot 布局与 BF16 计算。"),
+                io.Combo.Input("trajectory", options=["original", "refined"], optional=True, default="original",
+                               tooltip="refined 在 6、7 步重排末段并用前一步修正末步速度。按 Anima 1.2、shift 3 八步图校准。其他步数沿用原轨迹。"),
             ],
             outputs=[io.Latent.Output()],
         )
 
     @classmethod
-    def execute(cls, model, positive, negative, latent_image, seed, steps, protect, fuse=False):
+    def execute(cls, model, positive, negative, latent_image, seed, steps, protect, fuse=False, trajectory="original"):
         config = model.model.model_config.unet_config
         if config.get("image_model") != "anima":
             raise ValueError("请选择 Anima Turbo 模型，其他模型请使用原采样器。")
@@ -133,11 +159,15 @@ class FinbackAnimaSampler(io.ComfyNode):
             model = _late_fusion(model)
         sampling = model.get_model_object("model_sampling")
         schedule = comfy.samplers.calculate_sigmas(sampling, "simple", 10)
-        if steps == 5:
+        correction = 0.
+        if trajectory == "refined" and steps in REFINED:
+            penultimate, last, correction = REFINED[steps]
+            sigmas = torch.cat((schedule[:steps-2], schedule.new_tensor([penultimate, last, 0.])))
+        elif steps == 5:
             # Continuous grid selected on three prompts, checked on three more.
             sigmas = schedule.new_tensor([1., 0.9625582, 0.9081906, 0.7730445, 0.4908504, 0.])
         else:
             sigmas = schedule[GRIDS[steps]]
-        sampler = comfy.samplers.KSAMPLER(_sample, extra_options={"protect": protect})
+        sampler = comfy.samplers.KSAMPLER(_sample, extra_options={"protect": protect, "correction": correction})
         output = SamplerCustom.execute(model, True, seed, 1.0, positive, negative, sampler, sigmas, latent_image)
         return io.NodeOutput(output[0])

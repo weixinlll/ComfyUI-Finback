@@ -1,4 +1,4 @@
-"""Small, opt-in cross-session cache for plain MOSS and MiniMax text conditioning."""
+"""Opt-in cross-session cache for MOSS, MiniMax and Qwen Image 2.1 text conditioning."""
 import hashlib
 import json
 import logging
@@ -29,14 +29,20 @@ def cache_path(graph, node_id):
     encoder = graph.get_node(source)
     kind = encoder["class_type"]
     fields = dict(encoder["inputs"])
-    if slot != 0 or kind not in ("CLIPTextEncode", "MiniMaxH3ImageConditioning"):
+    if slot != 0 or kind not in ("CLIPTextEncode", "MiniMaxH3ImageConditioning", "TextEncodeQwenImage21"):
         return None
     if "latent" in links and (kind != "MiniMaxH3ImageConditioning" or links["latent"] != [source, 1]):
         return None
     clip, slot = fields.pop("clip")
     loader = graph.get_node(clip)
     args = loader["inputs"]
-    if slot != 0 or loader["class_type"] != "CLIPLoader" or args.get("type") not in ("moss_image", "minimax"):
+    if slot != 0 or loader["class_type"] != "CLIPLoader":
+        return None
+    if kind == "TextEncodeQwenImage21":
+        # Positive output, literal text only. Even a VAE-only edit path must bypass the cache.
+        if args.get("type") != "qwen_image" or fields.keys() - {"prompt", "negative_prompt", "resolution"}:
+            return None
+    elif args.get("type") not in ("moss_image", "minimax"):
         return None
     if any(isinstance(v, (list, dict)) for v in (*fields.values(), *args.values())):
         return None
@@ -101,7 +107,7 @@ class FinbackPromptCache(io.ComfyNode):
     def define_schema(cls):
         return io.Schema(
             node_id="FinbackPromptCache", category="Finback", display_name="Finback · 复用文本条件",
-            description="跨重启复用 MOSS 和 MiniMax 的纯文本编码。连接原始 CLIPLoader 和文本编码节点。H3 Image 同时接入该节点的空潜空间。缓存上限 64 MiB。",
+            description="跨重启复用 MOSS、MiniMax 和 Qwen Image 2.1 的纯文本编码。连接原始 CLIPLoader 和文本编码节点。Qwen 连接正向输出，H3 Image 同时接入空潜空间。缓存上限 64 MiB。",
             inputs=[io.Conditioning.Input("conditioning", lazy=True), io.Latent.Input("latent", optional=True, lazy=True)],
             outputs=[io.Conditioning.Output(), io.Latent.Output()],
             hidden=[io.Hidden.dynprompt, io.Hidden.unique_id],

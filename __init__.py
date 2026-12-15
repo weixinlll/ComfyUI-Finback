@@ -5,6 +5,7 @@ from comfy_api.latest import ComfyExtension, io
 
 from .attention import AttentionRouter, MODES, registered_backends
 from .anima import FinbackAnimaSampler
+from .branch import FinbackEulerFinish, FinbackEulerPreview
 from .decode import FinbackDecode
 from .h3 import FinbackH3ImageBatch, FinbackH3VideoPair, reuse_video_blocks, sparse_video
 from .live import FinbackAnimaLoader
@@ -12,6 +13,7 @@ from .moss import FinbackMossSigmas
 from .prompt import FinbackPromptCache
 from .qwen import FinbackQwenReuse, FinbackQwenSigmas
 from .sd import FinbackSD15Sampler
+from .video import FinbackSilentVideo
 from .zimage import FinbackZImageSigmas, install_late_attention
 
 
@@ -81,7 +83,8 @@ class FinbackExtension(ComfyExtension):
     async def get_node_list(self):
         nodes = [FinbackAccelerator, FinbackAnimaSampler, FinbackQwenSigmas, FinbackQwenReuse, FinbackZImageSigmas,
                 FinbackSD15Sampler, FinbackDecode, FinbackAnimaLoader, FinbackPromptCache, FinbackH3ImageBatch,
-                FinbackH3VideoPair, FinbackMossSigmas, FinbackFreshLatent]
+                FinbackH3VideoPair, FinbackMossSigmas, FinbackFreshLatent, FinbackSilentVideo,
+                FinbackEulerPreview, FinbackEulerFinish]
         if os.name == "nt":
             from .h3_fast import FinbackH3FastVideo, checkpoint
             if checkpoint():

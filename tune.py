@@ -249,6 +249,8 @@ def main():
     parser.add_argument("--reuse", nargs="+", choices=["cpu", "cpu_int8", "gpu_int4"], default=[],
                         help="Compare persistent Qwen 2.1 edit prefix caches across seeds")
     parser.add_argument("--steps", nargs="+", type=int, default=[])
+    parser.add_argument("--trajectories", nargs="+", choices=["original", "refined"], default=[],
+                        help="Compare original and corrected six/seven-step Anima trajectories")
     parser.add_argument("--last-sigmas", nargs="+", type=float, default=[],
                         help="Last noise levels for three-step FinbackMossSigmas")
     parser.add_argument("--group-sizes", nargs="+", type=int, choices=range(1, 9), default=[],
@@ -383,6 +385,9 @@ def main():
     initial_steps = graph[step_node]["inputs"].get("steps", 0)
     if not isinstance(seed, int) or not isinstance(initial_steps, int):
         parser.error("Use literal seed and steps")
+    if args.trajectories and (kind != "FinbackAnimaSampler" or not {6, 7}.intersection([initial_steps, *args.steps])):
+        parser.error("--trajectories needs FinbackAnimaSampler and a 6 or 7 step candidate")
+    initial_trajectory = config.get("trajectory", "original")
     initial_sigma = None
     if args.last_sigmas:
         if graph[step_node]["class_type"] != "FinbackMossSigmas" or 3 not in [initial_steps, *args.steps]:
@@ -416,6 +421,8 @@ def main():
             candidate[cache]["inputs"]["dtype"] = run["kv_dtype"]
         if run.get("steps"):
             candidate[step_node]["inputs"]["steps"] = run["steps"]
+        if "trajectory" in run:
+            sampling["trajectory"] = run["trajectory"]
         if run.get("last_sigma") is not None:
             candidate[step_node]["inputs"]["last_sigma"] = run["last_sigma"]
         if run.get("group_size") is not None:
@@ -456,6 +463,10 @@ def main():
     queue = json.loads(server.read("/queue"))
     if queue["queue_running"] or queue["queue_pending"]:
         parser.error("Run the test on an idle server")
+    if kind == "FinbackAnimaSampler" and "refined" in [initial_trajectory, *args.trajectories]:
+        inputs = json.loads(server.read("/object_info/FinbackAnimaSampler"))[kind]["input"]
+        if not any("trajectory" in fields for fields in inputs.values()):
+            parser.error("Update Finback and restart ComfyUI to enable the refined trajectory")
     info = json.loads(server.read("/object_info/FinbackAccelerator"))["FinbackAccelerator"]
     mode_info = info["input"]["required"]["mode"][1]
     allowed = mode_info["options"]
@@ -505,12 +516,14 @@ def main():
     initial_recipe = graph[loader]["inputs"]["recipe"] if loader is not None else None
     initial_mode = graph[patch]["inputs"]["mode"]
     baseline = (initial_recipe, initial_mode, initial_steps, original_tile, initial_guide,
-                initial_cache, initial_protect, initial_decoder, initial_fuse, initial_sigma, group_sizes[0])
+                initial_cache, initial_protect, initial_decoder, initial_fuse, initial_sigma, group_sizes[0], initial_trajectory)
     recipes = dict.fromkeys([initial_recipe, *args.anima_recipes])
     modes = dict.fromkeys([initial_mode, *args.modes])
     steps = dict.fromkeys([initial_steps, *args.steps])
-    schedules = [(count, initial_sigma) for count in steps]
-    schedules.extend((3, value) for value in dict.fromkeys(args.last_sigmas) if value != initial_sigma)
+    trajectories = dict.fromkeys([initial_trajectory, *args.trajectories])
+    schedules = [(count, initial_sigma, path) for count in steps for path in trajectories
+                 if count in (6, 7) or path == initial_trajectory]
+    schedules.extend((3, value, initial_trajectory) for value in dict.fromkeys(args.last_sigmas) if value != initial_sigma)
     tiles = dict.fromkeys([original_tile, *args.tiles])
     guides = dict.fromkeys([initial_guide, *args.guidance])
     caches = {initial_cache: None}
@@ -553,15 +566,16 @@ def main():
         references = [server.frames(row) for row in report["runs"][0]["samples"]]
         completed = {(run.get("anima_recipe", initial_recipe), run["mode"], run["steps"] or 0, run["tile"], run.get("guidance", initial_guide),
                       (run.get("kv_dtype"), run.get("reuse")), run.get("protect", initial_protect), run.get("decoder", "native"),
-                      run.get("fuse", False), run.get("last_sigma", initial_sigma), run.get("group_size"))
+                      run.get("fuse", False), run.get("last_sigma", initial_sigma), run.get("group_size"),
+                      run.get("trajectory", initial_trajectory))
                      for run in report["runs"]}
         if "best" in report:
             best = score(report["best"])
     else:
         folder.mkdir()
     for parts in itertools.product(recipes, modes, schedules, tiles, guides, caches, guards, decoders, fusions, group_sizes):
-        recipe, mode, (count, sigma), tile, guide, (kv, reuse), protect, decoder, fuse, group_size = parts
-        selection = (recipe, mode, count, tile, guide, (kv, reuse), protect, decoder, fuse, sigma, group_size)
+        recipe, mode, (count, sigma, trajectory), tile, guide, (kv, reuse), protect, decoder, fuse, group_size = parts
+        selection = (recipe, mode, count, tile, guide, (kv, reuse), protect, decoder, fuse, sigma, group_size, trajectory)
         if selection in completed:
             continue
         if mode in reuse_modes and count != 4:
@@ -574,6 +588,8 @@ def main():
             if (mode != "auto" and not fuse) or protect > count or protect == min(initial_protect, count):
                 continue
         settings = {}
+        if kind == "FinbackAnimaSampler" and ("trajectory" in config or trajectory != "original"):
+            settings["trajectory"] = trajectory
         if sigma is not None and count == 3:
             settings["last_sigma"] = sigma
         if group_size is not None:
@@ -586,6 +602,8 @@ def main():
         save["filename_prefix"] = f"{folder.name}/{mode}-{count}-{tile}" + (f"-{guide}" if guide else "")
         if "last_sigma" in settings:
             save["filename_prefix"] += f"-sigma{sigma}"
+        if trajectory == "refined":
+            save["filename_prefix"] += "-refined"
         if group_size is not None:
             save["filename_prefix"] += f"-group{group_size}"
         if recipe:
@@ -667,7 +685,7 @@ def main():
         if recipe:
             extra = recipe + " " + extra
         if settings:
-            extra += " ".join(f"{key}={value}" for key, value in settings.items())
+            extra += " " + " ".join(f"{key}={value}" for key, value in settings.items())
         print(f"{mode:20} {count or 'fixed'} steps {extra}   {decoder} tile={tile}   {median:.3f}s   max MAE {worst:.4f}   {peak} MiB", flush=True)
         if args.prefer == "ram" and remaining is None:
             raise RuntimeError("Missing system RAM samples")

@@ -34,6 +34,10 @@ Euler 在相邻噪声水平之间用一次模型预测更新潜变量。删掉�
 
 Anima 的 `protect` 控制开头几次预测。受保护时，`auto` 优先使用 Flash 或 PyTorch，`fuse` 也延后启用。融合路径要求兼容的 INT8 线性层与 BF16 计算，使用融合 AdaLN 和近似 GELU。改变步数后可以重新比较保护长度。
 
+Anima 采样器的 `trajectory` 默认值为 `original`。`refined` 只在六步、七步生效。六步保留原十步的前四次预测，再在 σ = 0.78、0.38 预测，七步保留前五次，再在 σ = 0.70、0.30 预测。最后一次更新使用 `v_last + c × (v_last − v_prev)`，六步系数 0.29，七步系数 0.21。前一次速度只在本次采样内复用。参数按 Anima Turbo 1.2、shift 3 的八步参考拟合。新权重和不同画幅需要重新验图。
+
+以八步 API 工作流为参考，可运行 `python tune.py workflow.api.json --modes auto --steps 7 6 --trajectories original refined --protect 4 3 --repeats 3 --min-ssim 0.85 --max-mae 0.04`。请按实际画质要求设置阈值。续跑时用 `--resume` 指向原结果目录，离线重选使用 `--reselect`。
+
 例如，将四步 MOSS 图导出为自己的 API 文件，保留 4 步为参考，再同时比较三步的不同末段采样点。
 
 ```sh
@@ -69,6 +73,8 @@ python pack.py qwen fused qwen-int8.safetensors qwen-fused.safetensors
 
 **文本编码。** MOSS 和 MiniMax 的原生 `CLIPLoader → CLIPTextEncode` 后接 `FinbackPromptCache`，再把条件送入引导器。H3 Image 使用 `MiniMaxH3ImageConditioning` 时，把它的条件与空潜空间一起接到缓存节点。支持的纯文本图会按编码器文件信息、版本和输入参数生成缓存键。跨重启缓存保存在 ComfyUI 用户目录的 `__finback/prompts`，目标上限为 64 MiB。缓存中有条件张量，清理后下次重新编码。[实现](prompt.py)
 
+**Qwen Image 2.1 纯文生图。** CFG 1 时将原生 `CLIPLoader` 设为 `qwen_image`，接 `TextEncodeQwenImage21`，正向输出接 `FinbackPromptCache → BasicGuider`。使用静态文本并断开 VAE、图像输入。首次计算后，重启服务仍能复用同一提示词的编码。改变模型精度或运行环境后，清空缓存再做精度对照。用两个全新进程生成同一种子，核对控制台的 `Reused text conditioning` 与 PNG 解码像素。[实现](prompt.py)
+
 **Qwen 编辑前缀。** 原版 Qwen Image 2.1 Turbo、CUDA、CFG 1 下，连接 `FinbackAccelerator → FinbackQwenReuse → BasicGuider`。固定参考图与编辑指令，连续换种子。`auto` 沿用原生缓存，`cpu` 保留原精度，`cpu_int8` 减少主机内存占用，`gpu_int4` 占用显存以减少传输。后两者可能改变编辑结果。模型补丁、前缀变化和可用空间会影响命中，查看 `Prefix hit` 与 `Prefix miss` 日志。[实现](qwen.py)
 
 **H3 多种子。** 权重需要从主机逐块送入显卡时，可在同一块驻留期间依次处理多个种子，保持每个种子的注意力与激活缩放独立。增大组数会同时保留更多中间状态。衡量收益时让两组生成相同总数的图，再比较每张平均耗时和显存峰值。
@@ -82,8 +88,17 @@ FinbackAccelerator + 单个空潜空间 → FinbackH3ImageBatch 或 FinbackH3Vid
 
 要求同一条纯文本条件、统一的采样时间表、原始 H3 主干和兼容的预取接口。图片支持 1–8 个连续种子。视频使用 `EmptyMiniMaxH3LatentAV`，产生相邻两个种子的两段结果。宽高取 32 的倍数。图片调优可用 `--group-sizes 1 2 4` 比较生成相同种子集合的总用时。[实现](h3.py)
 
+<a id="preview"></a>
+## 先预览，选中后继续算
+
+适用于 MOSS Image SFT 四步蒸馏版（shift 5）和 Qwen Image 2.1 Turbo 的单张纯文生图，Euler，CFG 1。将 MODEL、正向 CONDITIONING、空 LATENT 和固定 seed 接到 `FinbackEulerPreview`，输出接 `FinbackEulerFinish → VAEDecode`。种子生成后操作选 fixed，先用 preview 出图，选中后只把定稿节点切到 final 再运行。
+
+相同的噪声、条件、采样点和潜变量允许两条轨迹共用预测。最后一次共用预测处，分别按两条轨迹的步长更新，把完整轨迹的潜变量保存在 CPU。MOSS 用原四步的前三个采样点预览，定稿补一次。第三个采样点约为 0.8333，和单独三步的 0.82 有细微差异。Qwen 七步预览已算前四次，定稿补四次。恢复时直接用采样器内的状态，避免重复加噪和潜变量格式转换。重启服务、改动上游输入或清理图缓存会重算预览。只需要一张成图时直接使用完整步数更快。[实现](branch.py)
+
 <a id="h3"></a>
 ## H3 视频的三种取舍
+
+**静音视频输出。** 将 VAE 解码的偶数宽高 RGB 帧送至 `FinbackSilentVideo → SaveVideo`，选 MP4 和 auto。整段复用同一个 PyAV 色彩转换器，CPU 将浮点帧逐帧转成 8 位 sRGB，按 YUV420P 和 H.264 CRF 18 编码。可选 NVENC 需要驱动和 PyAV 支持，会改变压缩结果。测量时先固定解码帧单测保存，再强制重算采样与解码，核对输出帧数、时间戳和逐帧 RGB 差异。更换 VAE 时独立检查纹理和运动变化。[实现](video.py)
 
 ### 缩短每次注意力计算
 

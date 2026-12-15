@@ -19,7 +19,7 @@ options = ("mode", "steps", "tile", "guidance", "kv_dtype", "reuse", "protect",
 
 def settings(run):
     return (*[run.get(k) for k in options],
-            run.get("decoder", "native"), run.get("fuse", False))
+            run.get("decoder", "native"), run.get("fuse", False), run.get("trajectory", "original"))
 
 
 def compare(first, second):
@@ -42,6 +42,8 @@ def compare(first, second):
         if not seeds:
             continue
         result = {k: run[k] for k in options if k in run}
+        if "trajectory" in run:
+            result["trajectory"] = run["trajectory"]
         result["decoder"] = run.get("decoder", "native")
         result["fuse"] = run.get("fuse", False)
         result["seeds"] = seeds
