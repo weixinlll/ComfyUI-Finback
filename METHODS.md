@@ -149,17 +149,22 @@ python pack_h3.py base-w6a8.safetensors turbo-bf16.safetensors h3-act-scales.saf
 
 将 `FinbackAccelerator → FinbackMossSFTSampler → VAEDecode → SaveImage` 接入原版 MOSS Image SFT。使用 shift 5、单张 1024×1024、空负向提示，移除蒸馏 LoRA。节点固定使用 25 步 ER-SDE、simple 调度和 CFG 2.5。
 
-| 模式 | 正向次数 | 负向次数 | 三个题材的实测耗时与参考 SSIM |
-| --- | ---: | ---: | --- |
-| `full` | 25 | 25 | 37.19 秒，参考 |
-| `quality` | 25 | 16 | 30.41 秒，0.9844 |
-| `fast` | 25 | 10 | 26.92 秒，0.9388 |
-| `joint32`（实验） | 20 | 12 | 插件端复测待完成 |
+各模式保留 25 次随机更新。跳过负向计算时，采样器利用最近一次双路结果、正向变化和潜变量位移，分别预测低频和高频修正。`joint32` 在 5 次更新中同时预测两路。`mix32` 同样计算 32 次分支，在第 11 次更新补算负向，在第 14 次更新同时预测两路。
 
-各模式保留 25 次随机更新。跳过负向计算时，采样器利用最近一次双路结果、正向变化和潜变量位移，分别预测低频和高频修正。`joint32` 还在其中 5 次更新中同时预测两路。上表来自单机小样本，SSIM 表示与同种子 `full` 输出的接近程度。将节点设为 `full` 后导出 API 图，再用自己的内容对照。步数由采样器固定。
+| 模式 | 正向次数 | 负向次数 | 平均整图耗时 | 平均亮度 SSIM |
+| --- | ---: | ---: | ---: | ---: |
+| `full` | 25 | 25 | 39.26 秒 | 1.0000 |
+| `quality`（默认） | 25 | 16 | 30.78 秒 | 0.9909 |
+| `fast` | 25 | 10 | 26.32 秒 | 0.9514 |
+| `joint32`（实验） | 20 | 12 | 24.85 秒 | 0.9682 |
+| `mix32`（实验，研究实现计时） | 19 | 13 | 24.22 秒 | 0.9735 |
+
+在一张 RTX 5060 Laptop 8 GiB 上，用两个新题材各测一次，每个题材固定种子，预热后按相反顺序运行各模式。SSIM 衡量与同种子 `full` 图像的接近程度。两种 32 次分支方案都保留了怀表的一根细指针，`fast` 漏掉了这根指针。`mix32` 的整图数据来自研究实现，插件端整图复测待完成。两种方案相差约 0.63 秒，样本量不足以确定速度排名。
+
+将节点设为 `full` 后导出 API 图，再用自己的内容对照。建议同时检查文字、细线和纹理。
 
 ```sh
-python tune.py my-api.json --modes native --guidance quality fast joint32 --repeats 3 --max-mae 0.03 --output run-moss
+python tune.py my-api.json --modes native --guidance quality fast joint32 mix32 --repeats 3 --max-mae 0.03 --output run-moss
 ```
 
 [引导预测实现](moss_guidance.py)

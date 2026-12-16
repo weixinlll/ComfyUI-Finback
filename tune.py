@@ -339,7 +339,7 @@ def main():
                         help="Last noise levels for three-step FinbackMossSigmas")
     parser.add_argument("--group-sizes", nargs="+", type=int, choices=range(1, 9), default=[],
                         help="Compare H3 Image group sizes against single requests for the same seeds")
-    parser.add_argument("--guidance", nargs="+", choices=["full", "quality", "fast", "joint32"], default=[],
+    parser.add_argument("--guidance", nargs="+", choices=["full", "quality", "fast", "joint32", "mix32"], default=[],
                         help="Guidance variants for FinbackSD15Sampler or FinbackMossSFTSampler")
     parser.add_argument("--repeats", type=int, default=3)
     destination = parser.add_mutually_exclusive_group()
@@ -436,8 +436,8 @@ def main():
         parser.error("--fusion requires FinbackAnimaSampler")
     if kind not in fixed_guidance and args.guidance:
         parser.error("--guidance requires FinbackSD15Sampler or FinbackMossSFTSampler")
-    if "joint32" in args.guidance and kind != "FinbackMossSFTSampler":
-        parser.error("joint32 requires FinbackMossSFTSampler")
+    if {"joint32", "mix32"}.intersection(args.guidance) and kind != "FinbackMossSFTSampler":
+        parser.error("joint32 and mix32 require FinbackMossSFTSampler")
     if kind in fixed_guidance and args.steps:
         parser.error(f"{kind} uses a fixed schedule. Omit --steps.")
     if kind == "FinbackAnimaSampler" and any(not 4 <= n <= 10 for n in args.steps):

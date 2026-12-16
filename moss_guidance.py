@@ -46,6 +46,10 @@ PREDICTIONS["joint32"] = {
     **{i: PREDICTIONS["fast"][i] for i in (12, 13, 14, 16, 20, 22, 24)},
 }
 
+# Reallocate one forward from step 13 to step 10 (zero-based). The last
+# measured pair at each remaining positive-only step is unchanged.
+PREDICTIONS["mix32"] = {i: PREDICTIONS["fast"][i] for i in (12, 14, 16, 20, 22, 24)}
+
 # Predict both branches' combined result from the most recent positive step.
 SKIP_BOTH = {
     15: (0.2156244566, 0.1341795741, 0.01987368526, 0.01400521249, -0.4919838707, -0.5700211701, 0.01941057743, 0.03918504487),
@@ -53,6 +57,15 @@ SKIP_BOTH = {
     19: (0.3208602515, 0.2383470127, 0.02611917238, 0.02419443596, -0.6385414193, -0.8482962154, 0.01677167538, 0.04357830334),
     21: (0.4263726201, 0.3528476055, 0.04908548332, 0.045610389, -0.9285327005, -1.045261256, 0.02590859926, 0.05226739084),
     23: (0.6869021294, 0.6086208895, 0.09302744556, 0.09642508955, -0.9484532658, -1.0875675, 0.03886433003, 0.0632627062),
+}
+
+
+SKIPS = {
+    "joint32": SKIP_BOTH,
+    "mix32": {
+        **SKIP_BOTH,
+        13: (0.1860383014, 0.1041687351, 0.02104595082, 0.01100409193, -0.4796458815, -0.6082346062, 0.01561182103, 0.05156466987),
+    },
 }
 
 
@@ -67,7 +80,7 @@ def combine(fields, weights):
 
 def predictor(mode):
     plan = PREDICTIONS[mode]
-    skipped = SKIP_BOTH if mode == "joint32" else {}
+    skipped = SKIPS.get(mode, {})
     step = 0
     anchor = None
     previous = None
@@ -110,14 +123,15 @@ class FinbackMossSFTSampler(io.ComfyNode):
             display_name="Finback · MOSS SFT 分频引导（实验）",
             category="Finback",
             description="原版 MOSS SFT 单张 1024×1024 文生图，空负向提示，25 步 er_sde，CFG 2.5。"
-                        "quality、fast、full 分别计算 16、10、25 次负向分支。joint32 计算 20 次正向与 12 次负向。预测可能改变细节。",
+                        "quality、fast、full 分别计算 16、10、25 次负向分支。实验模式 joint32 和 mix32 "
+                        "分别计算 20+12、19+13 次正向与负向分支。预测可能改变细节。",
             inputs=[
                 io.Model.Input("model"),
                 io.Conditioning.Input("positive"),
                 io.Conditioning.Input("negative"),
                 io.Latent.Input("latent_image"),
                 io.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff, control_after_generate=True),
-                io.Combo.Input("mode", options=["quality", "fast", "full", "joint32"], default="quality"),
+                io.Combo.Input("mode", options=["quality", "fast", "full", "joint32", "mix32"], default="quality"),
             ],
             outputs=[io.Latent.Output()],
         )

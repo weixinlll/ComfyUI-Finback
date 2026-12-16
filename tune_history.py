@@ -11,7 +11,7 @@ OPTIONS = {
     "mode": MODES, "decoder": {"native","spatial","fused","polyphase","balanced","fast"}, "trajectory": {"original","refined"},
     "anima_recipe": {"source","rot8","keepkv","middle","mlp"},
     "kv_dtype": {"default","int8","int4"}, "reuse": {"auto","cpu","cpu_fused","cpu_int8","gpu_int4","gpu"},
-    "guidance": {"full","quality","fast","joint32"},
+    "guidance": {"full","quality","fast","joint32","mix32"},
 }
 SCHEDULES = {"FinbackAnimaSampler":"anima", "FinbackMossSigmas":"moss", "FinbackQwenSigmas":"qwen21",
              "FinbackMossSFTSampler":"moss-sft-25",
