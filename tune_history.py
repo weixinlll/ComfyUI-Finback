@@ -1,0 +1,158 @@
+"""Portable numerical hints for ordering a local sweep. No graph or prompt serialization."""
+import itertools
+import json
+import math
+from statistics import median
+
+FORMAT = "finback-tuning-v1"
+MODES = {"quality","auto","native","pytorch","flash","comfy_kitchen_int8","sage","xformers",
+         "sub_quad","split","zimage_late","h3_sol","h3_reuse24","h3_reuse","h3_fused","h3_fused_split","h3_fused_reuse"}
+OPTIONS = {
+    "mode": MODES, "decoder": {"native","spatial","fused","polyphase","balanced","fast"}, "trajectory": {"original","refined"},
+    "anima_recipe": {"source","rot8","keepkv","middle","mlp"},
+    "kv_dtype": {"default","int8","int4"}, "reuse": {"auto","cpu","cpu_fused","cpu_int8","gpu_int4","gpu"},
+    "guidance": {"full","quality","fast","joint32"},
+}
+SCHEDULES = {"FinbackAnimaSampler":"anima", "FinbackMossSigmas":"moss", "FinbackQwenSigmas":"qwen21",
+             "FinbackMossSFTSampler":"moss-sft-25",
+             "EmptyMiniMaxH3LatentAV":"h3-video", "FinbackH3ImageBatch":"h3-image"}
+
+
+def number(value, limit=65536):
+    if type(value) not in (float, int) or not 0 <= value <= limit:
+        raise ValueError("Invalid numeric tuning feature")
+    return value
+
+
+def context(graph, plan):
+    nodes = {n["class_type"]: n["inputs"] for n in graph.values()}
+    family = next((family for node,family in SCHEDULES.items() if node in nodes), None)
+    band = nodes.get("FinbackCalibratedFlow", {}).get("mode")
+    if not family and band in ("band4", "band5"):
+        family = "qwen21-" + band
+    if not family:
+        raise ValueError("Tuning history supports Anima, MOSS, Qwen Image 2.1 and MiniMax H3")
+    if family == "qwen21" and nodes["FinbackQwenSigmas"].get("edit"):
+        family = "qwen21-edit"
+    size = next((nodes[key] for key in ("EmptyLatentImage","EmptyFlux2LatentImage",
+                "EmptyMiniMaxH3LatentAV","MiniMaxH3ImageConditioning") if key in nodes), {})
+    shape = [number(size.get(key, default)) for key,default in (("width",0),("height",0),("length",1))]
+    if not all(shape):
+        raise ValueError("Tuning history requires a fixed output size")
+    batch = nodes.get("FinbackH3ImageBatch",{}).get("count", size.get("batch_size",1))
+    if "FinbackH3VideoPair" in nodes:
+        batch = 2
+    shape.append(number(plan.get("burst_images",batch)))
+    gpu = (plan["devices"] or [{}])[0]
+    vendor = next((s for s in ("NVIDIA","AMD","INTEL","APPLE") if s in gpu.get("name","").upper()),"other")
+    capacity = number(gpu.get("total",0), 2**50) / 2**30
+    bucket = next((gb for gb in (4,6,8,12,16,24,32,48,80) if capacity <= gb), 96)
+    system = plan.get("hardware",{}).get("system")
+    return dict(family=family, shape=shape, vendor=vendor, vram_class=bucket if capacity else 0,
+                system=system if system in ("Windows","Linux","Darwin") else "other")
+
+
+def features(run):
+    values = {"decoder":"native","trajectory":"original"}
+    for key,allowed in OPTIONS.items():
+        value = run.get(key)
+        if value is not None:
+            if value not in allowed:
+                raise ValueError(f"Unsupported tuning field {key}")
+            values[key] = value
+    if "mode" not in values:
+        raise ValueError("Unexpected tuning mode")
+    for key in ("steps","tile","protect","last_sigma","group_size"):
+        if run.get(key) is not None:
+            values[key] = number(run[key])
+    if type(run.get("fuse",False)) is not bool:
+        raise ValueError("Invalid fusion flag")
+    values["fuse"] = run.get("fuse",False)
+    return values
+
+
+def export(path, graph, report):
+    runs = report["runs"]
+    base = number(runs[0]["median_s"])
+    moss = next((n["inputs"] for n in graph.values() if n["class_type"] == "FinbackMossSigmas"), None)
+    rows = []
+    for run in runs:
+        row = dict(options=features(run), speedup=round(base / number(run["median_s"]),4),
+                   max_mae=round(number(run["max_mae"],1),6))
+        if moss and run["steps"] == 3 and "last_sigma" not in row["options"]:
+            row["options"]["last_sigma"] = number(moss["last_sigma"], 1)
+        if run.get("min_ssim") is not None:
+            row["min_ssim"] = round(number(run["min_ssim"]+1,2)-1,6)
+        if "max_alpha_error" in run:
+            row["max_alpha_error"] = number(run["max_alpha_error"],255)
+        if "min_edge_ratio" in run:
+            row["min_edge_ratio"] = number(run["min_edge_ratio"],1)
+        if "min_subject_ssim" in run:
+            row["min_subject_ssim"] = number(run["min_subject_ssim"]+1,2)-1
+        if "min_transparent_fraction" in run:
+            row["min_transparent_fraction"] = number(run["min_transparent_fraction"],1)
+        if run.get("peak_mib") is not None:
+            row["peak_mib"] = 128 * math.ceil(number(run["peak_mib"],2**20) / 128)
+        rows.append(row)
+    document = dict(format=FORMAT, workload=context(graph,report["plan"]), rows=rows)
+    with path.open("x",encoding="utf8") as stream:
+        json.dump(document, stream, indent=2, allow_nan=False)
+
+
+def parts_for(options, axes, moss_sigma=None):
+    opt = features(options)
+    steps = opt.get("steps",0)
+    sigma = axes[2][0][1]
+    if steps == 3 and moss_sigma is not None:
+        recorded = opt.get("last_sigma")
+        if recorded is None or (sigma is None and recorded != moss_sigma):
+            return None
+        if sigma is not None:
+            sigma = recorded
+    elif "last_sigma" in opt:
+        return None
+    schedule = (steps, sigma, opt["trajectory"])
+    parts = (opt.get("anima_recipe"), opt["mode"], schedule, opt.get("tile",0), opt.get("guidance"),
+             (opt.get("kv_dtype"),opt.get("reuse")), opt.get("protect"), opt["decoder"],
+             opt["fuse"], opt.get("group_size"))
+    if all(value in axis for value,axis in zip(parts,axes)):
+        return parts
+
+
+def ordered(paths, graph, plan, axes):
+    # Only prioritize combinations in the user-requested product. The first run is the reference.
+    first = tuple(next(iter(axis)) for axis in axes)
+    current = context(graph,plan)
+    moss_sigma = next((n["inputs"]["last_sigma"] for n in graph.values()
+                       if n["class_type"] == "FinbackMossSigmas"), None)
+    times = {}
+    for path in paths:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if data["format"] != FORMAT:
+            raise ValueError("Unexpected Finback history version")
+        if data["workload"] != current or parts_for(data["rows"][0]["options"],axes,moss_sigma) != first:
+            continue
+        for row in data["rows"][1:]:
+            parts = parts_for(row["options"],axes,moss_sigma)
+            if not parts or parts == first or number(row["max_mae"],1) > plan["max_mae"]:
+                continue
+            if "min_ssim" in plan and row.get("min_ssim",-2) < plan["min_ssim"]:
+                continue
+            if "max_alpha_error" in plan and row.get("max_alpha_error",256) > plan["max_alpha_error"]:
+                continue
+            if "min_edge_ratio" in plan and row.get("min_edge_ratio",-1) < plan["min_edge_ratio"]:
+                continue
+            if "min_subject_ssim" in plan and row.get("min_subject_ssim",-2) < plan["min_subject_ssim"]:
+                continue
+            if "min_transparent_fraction" in plan and row.get("min_transparent_fraction",-1) < plan["min_transparent_fraction"]:
+                continue
+            if plan.get("max_vram_mib") is not None and row.get("peak_mib",math.inf) > plan["max_vram_mib"]:
+                continue
+            cost = number(row["speedup"])
+            if plan.get("prefer") == "memory":
+                cost = -number(row.get("peak_mib",2**20),2**20)
+            times.setdefault(parts,[]).append(cost)
+    preferred = sorted(times, key=lambda parts: median(times[parts]), reverse=True)
+    print(f"History prioritized {len(preferred)} requested combinations after the baseline")
+    return itertools.chain([first], preferred,
+                           (p for p in itertools.product(*axes) if p != first and p not in times))

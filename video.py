@@ -7,6 +7,16 @@ from comfy_api.latest import InputImpl, io
 
 
 def encode(images, fps, encoder):
+    def frames():
+        for image in images:
+            rgb = image.detach().float().cpu().numpy()
+            scaled = rgb * 255
+            yield scaled.clip(0, 255, out=scaled).astype(np.uint8)
+
+    return encode_frames(frames(), images.shape[1:3], fps, encoder)
+
+
+def encode_frames(frames, size, fps, encoder):
     import av
     from av.video.reformatter import ColorPrimaries, ColorRange, ColorTrc, VideoReformatter
 
@@ -19,7 +29,7 @@ def encode(images, fps, encoder):
     buffer = BytesIO()
     with av.open(buffer, mode="w", format="mp4") as output:
         stream = output.add_stream(encoder, rate=Fraction(round(fps * 1000), 1000))
-        stream.height, stream.width = images.shape[1:3]
+        stream.height, stream.width = size
         stream.pix_fmt = "yuv420p"
         if encoder == "h264_nvenc":
             stream.options = {"preset": "p4", "rc": "constqp", "qp": "18"}
@@ -28,10 +38,7 @@ def encode(images, fps, encoder):
         color(stream.codec_context)
         # The size, source space and output format are fixed across this video.
         converter = VideoReformatter()
-        for image in images:
-            rgb = image.detach().float().cpu().numpy()
-            scaled = rgb * 255
-            pixels = scaled.clip(0, 255, out=scaled).astype(np.uint8)
+        for pixels in frames:
             frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
             frame = converter.reformat(frame, format="yuv420p", dst_colorspace=1)
             color(frame)

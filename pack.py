@@ -8,6 +8,7 @@ import struct
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 import torch
@@ -20,6 +21,7 @@ DTYPES = {torch.float32: "F32", torch.bfloat16: "BF16", torch.float16: "F16",
 HEADER_BYTES = 256 * 1024
 CONVROT = {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}
 RECIPES = {"klein": ["rot8", "nvfp4", "w6a8", "w4a8", "middle", "i8", "mixed", "fp8"],
+           "moss": ["rot8"],
            "anima": ["rot8", "middle", "mixed", "nvfp4", "i8", "mlp", "keepkv", "bf16"],
            "qwen": ["fused", "mid", "all", "up", "down", "mlp", "w6a8", "w4a8", "w6mid"]}
 
@@ -272,6 +274,64 @@ def qwen(state, writer, recipe):
             qwen_projection(state, writer, name, recipe)
 
 
+def moss_projection(state, adapter, writer, name, strength):
+    config = json.loads(bytes(state.get_tensor(name + ".comfy_quant").tolist()))
+    values = state.get_tensor(name + ".weight").cuda()
+    scale = state.get_tensor(name + ".weight_scale").cuda()
+    if config != CONVROT or values.dtype != torch.int8 or scale.shape != (values.shape[0], 1):
+        raise ValueError(f"Expected per-channel INT8 ConvRot in {name}")
+    params = TensorWiseINT8Layout.Params(scale=scale, orig_dtype=torch.bfloat16,
+                                        orig_shape=values.shape, convrot=True, convrot_groupsize=256)
+    weight = TensorWiseINT8Layout.dequantize(values, params)
+    names = [name]
+    if name.endswith(".qkv"):
+        names = [name.removesuffix("qkv") + part for part in "qkv"]
+    for part, key in zip(weight.chunk(len(names)), names):
+        prefix = "diffusion_model." + key
+        down = adapter.get_tensor(prefix + ".lora_down.weight").cuda().bfloat16()
+        up = adapter.get_tensor(prefix + ".lora_up.weight").cuda().bfloat16()
+        if (down.ndim != 2 or up.ndim != 2 or not down.shape[0] or down.shape[0] != up.shape[1]
+                or (up.shape[0], down.shape[1]) != part.shape):
+            raise ValueError(f"Adapter dimensions disagree with {key}")
+        alpha = adapter.get_tensor(prefix + ".alpha").item() / down.shape[0]
+        part.add_((up @ down) * (strength * alpha))
+
+    # DynamicVRAM seeds stochastic requantization with the module name, once for all QKV slices.
+    seed = zlib.crc32(("diffusion_model." + name).encode())
+    encoded, params = TensorWiseINT8Layout.quantize(weight, per_channel=True, convrot=True,
+                                                    stochastic_rounding=seed)
+    writer.layer(name, CONVROT, {"weight_scale": params.scale, "weight": encoded})
+
+
+def moss(state, writer, adapters):
+    if not adapters or len(adapters) != 1:
+        raise ValueError("MOSS rot8 needs one four-step adapter and its strength")
+    path, strength = adapters[0]
+    strength = float(strength)
+    if not math.isfinite(strength) or strength == 0:
+        raise ValueError("Choose a finite nonzero MOSS adapter strength")
+    layers = [f"layers.{i}.proj.{key}" for i in range(42) for key in ("qkv", "o", "ffn_up_gate", "ffn_down")]
+    found = {k.removesuffix(".comfy_quant") for k in state.keys() if k.endswith(".comfy_quant")}
+    if found != set(layers) or "shared_block_modulation.weight" not in state.keys():
+        raise ValueError("Expected MOSS Image SFT INT8 ConvRot with 42 fused QKV blocks")
+    others = set(state.keys()) - {k + "." + s for k in layers for s in ("weight", "weight_scale", "comfy_quant")}
+    expected = {f"diffusion_model.layers.{i}.proj.{key}.{suffix}" for i in range(42)
+                for key in ("q", "k", "v", "o", "ffn_up_gate", "ffn_down")
+                for suffix in ("alpha", "lora_up.weight", "lora_down.weight")}
+    with open_weights(path) as adapter:
+        if set(adapter.keys()) != expected:
+            raise ValueError("Expected MOSS four-step LoRA with separate Q/K/V and alpha for every projection")
+        for key in sorted(others):
+            if not key.endswith(".config"):
+                writer.add(key, state.get_tensor(key))
+        for name in layers:
+            moss_projection(state, adapter, writer, name, strength)
+    # Variable-length attention metadata goes last to keep the matrix offsets aligned.
+    for key in sorted(others):
+        if key.endswith(".config"):
+            writer.add(key, state.get_tensor(key))
+
+
 @torch.inference_mode()
 def pack(model, recipe, source, output, merge=None):
     if recipe not in RECIPES[model] or output.suffix != ".safetensors":
@@ -289,12 +349,14 @@ def pack(model, recipe, source, output, merge=None):
             writer = Writer(file)
             if "_quantization_metadata" in (state.metadata() or {}):
                 raise ValueError("Input already packed")
-            converter = {"klein": klein, "anima": anima, "qwen": qwen}[model]
-            if merge is not None:
+            if model == "moss":
+                moss(state, writer, merge)
+            elif merge is not None:
                 if model != "anima":
-                    raise ValueError("Adapter merging supports Anima only")
+                    raise ValueError("Adapter merging supports Anima and MOSS")
                 anima(state, writer, recipe, merge)
             else:
+                converter = {"klein": klein, "anima": anima, "qwen": qwen}[model]
                 converter(state, writer, recipe)
             writer.finalize(state.metadata())
         with safe_open(str(stage), framework="pt", device="cpu") as result:
@@ -320,12 +382,18 @@ if __name__ == "__main__":
     p.add_argument("source", type=Path)
     p.add_argument("output", type=Path)
     p.add_argument("--lora", action="append", nargs=2, metavar=("FILE", "STRENGTH"), default=[],
-                   help="Apply a linear Anima LoRA or LoHa before quantization. Repeat in workflow order.")
+                   help="Apply one MOSS four-step LoRA, or Anima LoRA/LoHa adapters in workflow order.")
     p.add_argument("--comfy-root", type=Path, default=Path(__file__).resolve().parents[2])
     args = p.parse_args()
-    if args.lora and args.model != "anima":
-        p.error("--lora requires the Anima model")
+    if args.lora and args.model not in ("anima", "moss"):
+        p.error("--lora requires Anima or MOSS")
+    if args.model == "moss" and len(args.lora) != 1:
+        p.error("moss rot8 requires exactly one --lora FILE STRENGTH")
     if args.recipe == "bf16" and not args.lora:
         p.error("bf16 creates a merged Anima model and needs --lora")
-    merge = anima_adapters(args.source, args.lora, args.comfy_root) if args.lora else None
+    merge = None
+    if args.model == "moss":
+        merge = args.lora
+    elif args.lora:
+        merge = anima_adapters(args.source, args.lora, args.comfy_root)
     print(json.dumps(pack(args.model, args.recipe, args.source, args.output, merge=merge)))

@@ -144,6 +144,42 @@ python pack_h3.py base-w6a8.safetensors turbo-bf16.safetensors h3-act-scales.saf
 
 `tile_size=0` 表示整图。显存不足时尝试分块，例如 512。较小分块需要重复处理重叠区域，请检查接缝和总耗时。控制台会记录单帧路径是否启用。布局不满足条件时沿用原生解码。[解码器](decode.py) · [Triton 实现](rms.py)
 
+<a id="moss-guidance"></a>
+## 原版 MOSS 的引导分支预测
+
+将 `FinbackAccelerator → FinbackMossSFTSampler → VAEDecode → SaveImage` 接入原版 MOSS Image SFT。使用 shift 5、单张 1024×1024、空负向提示，移除蒸馏 LoRA。节点固定使用 25 步 ER-SDE、simple 调度和 CFG 2.5。
+
+| 模式 | 正向次数 | 负向次数 | 三个题材的实测耗时与参考 SSIM |
+| --- | ---: | ---: | --- |
+| `full` | 25 | 25 | 37.19 秒，参考 |
+| `quality` | 25 | 16 | 30.41 秒，0.9844 |
+| `fast` | 25 | 10 | 26.92 秒，0.9388 |
+| `joint32`（实验） | 20 | 12 | 插件端复测待完成 |
+
+各模式保留 25 次随机更新。跳过负向计算时，采样器利用最近一次双路结果、正向变化和潜变量位移，分别预测低频和高频修正。`joint32` 还在其中 5 次更新中同时预测两路。上表来自单机小样本，SSIM 表示与同种子 `full` 输出的接近程度。将节点设为 `full` 后导出 API 图，再用自己的内容对照。步数由采样器固定。
+
+```sh
+python tune.py my-api.json --modes native --guidance quality fast joint32 --repeats 3 --max-mae 0.03 --output run-moss
+```
+
+[引导预测实现](moss_guidance.py)
+
+<a id="specialized"></a>
+## 跨步采样、融合与流式保存
+
+### MOSS 四步 LoRA 和 Qwen Image 2.1 Turbo
+
+- 将同一个模型接入 `BasicGuider`（CFG 1）和 `FinbackCalibratedFlow`，把后者的 `SAMPLER` 与 `SIGMAS` 同时接到同一个 `SamplerCustomAdvanced`。实验模式 `detail` 和 `fast` 在 MOSS 上分别调用模型 3 和 2 次，在 Qwen 上分别调用 5 和 4 次。Qwen 的 `band4`、`band5` 针对 1024 方图进行末步分频校正。检查文字、姿势和透明边缘。[跨步采样](flow.py)
+- Qwen 分频预览使用 `FinbackQwenBandPreview → FinbackEulerFinish`。先选 `preview`，保持种子和上游参数，切到 `final` 后再次运行。缓存命中时复用前两步，再计算六步。[续算实现](branch.py)
+- 批量选片可用 `FinbackProofs → FinbackShortlist → FinbackChoose → SaveImage`。在 ComfyUI 用户目录的 `__finback/tiny/` 下放置对应的小解码器，重启后注册节点。MOSS 用 `taef2.safetensors`，Qwen 用 `taeqi2_1.safetensors`。定稿编号 0 查看候选图，精看列表填 `2,6` 后，定稿编号 2 对应原第六张。[选片实现](proof.py)
+- Qwen 的 `FinbackQwenReuse` 可比较 `cpu` 和 `cpu_fused`。后者与 `FinbackMossFusion` 的融合路径面向 CUDA 上组宽 256 的 INT8 ConvRot 权重，需兼容的 comfy-kitchen、CUTLASS 和运行时编译支持。用 `--disable-comfy-compiler` 启动 ComfyUI 并检查融合日志。Qwen 1024 方图透明输出的一组配对测试中，每种模式测两次，耗时从 6.23 秒降至 5.81 秒，最大 MAE 为 0。解码和保存可分别测试需要 Triton 的 `FinbackDecode` 的 `polyphase` 模式和并行保存节点 `FinbackSavePNG`。[Qwen 融合](qwen_fused.py) · [MOSS 融合](moss_fused.py)
+
+### MiniMax H3 视频
+
+在混合 NVFP4 视频模型上，`h3_fused` 需要 CUDA、Triton 和 Sage。`h3_fused_split` 在动态显存模式下按层分两批预取权重。两组不同题材的配对测试中，每组固定种子和解码器，只切换预取方式，总耗时降低约 7%，组内 MP4 的 SHA-256 相同。显存充足时应重新测量调度成本。`h3_fused_reuse` 复用 36 层的结果，可能改变画面。[融合](h3_fused.py) · [预取](h3_split.py)
+
+将单段 640×384、124 帧潜变量和原版视频 VAE 接入 `FinbackH3Stream`，再连到 `SaveVideo`，选择 MP4 和自动编码。默认 24 fps，输出静音 H.264。先用 `native` 对照，再检查 `balanced` 或 `fast` 带来的画面变化。调优器仍采用逐帧 PNG 进行比较。[流式保存](h3_stream.py)
+
 ## 怎样读一轮结果
 
 - 每个候选先预热，再比较相同的正式种子。`FinbackFreshLatent` 只在临时请求里让采样重新执行。调优器检查采样、解码、保存是否命中图缓存，上游模型与文本编码仍可复用。

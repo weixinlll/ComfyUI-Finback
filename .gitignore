@@ -2,5 +2,6 @@
 /*
 !/.gitignore
 !/*.py
+!/conv16.cu
 !/README.md
 !/METHODS.md

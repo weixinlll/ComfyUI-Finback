@@ -44,7 +44,7 @@ class FinbackQwenSigmas(io.ComfyNode):
         return io.NodeOutput(torch.tensor(grid[steps], dtype=torch.float32))
 
 
-_PLACEMENT = {"cpu": ("cpu", "default"), "cpu_int8": ("cpu", "int8"), "gpu_int4": ("gpu", "int4")}
+_PLACEMENT = {"cpu": ("cpu", "default"), "cpu_int8": ("cpu", "int8"), "gpu_int4": ("gpu", "int4"), "gpu": ("gpu", "default")}
 
 
 def _reuse_prefix(patcher, mode):
@@ -62,6 +62,9 @@ def _reuse_prefix(patcher, mode):
     options["qwen_image21_cache"] = settings
     attention = options.get("optimized_attention_override")
     revision = patcher.patches_uuid
+    # A locally installed image-only forward delegates all prefix rows to the
+    # original block. A downstream change to any such forward invalidates reuse.
+    image_forwards = dict(patcher.object_patches)
     storage = patcher.load_device if location == "gpu" else torch.device("cpu")
     store = PoseBranchCache(store_device=storage, dtype=dtype)
     first = True
@@ -76,7 +79,9 @@ def _reuse_prefix(patcher, mode):
             disabled = any((options != settings, current.patches_uuid != revision,
                             current.patches, current.hook_patches, current.weight_wrapper_patches,
                             active.get("optimized_attention_override") is not attention,
-                            set(current.object_patches) != {path}))
+                            current.object_patches.get(path) is not select,
+                            len(current.object_patches) != len(image_forwards) + 1,
+                            any(current.object_patches.get(k) is not f for k, f in image_forwards.items())))
         if disabled:
             first = False
             return native(key, cache_bytes, device, options)
@@ -124,11 +129,11 @@ class FinbackQwenReuse(io.ComfyNode):
             node_id="FinbackQwenReuse",
             display_name="Finback · Qwen 2.1 编辑复用",
             category="Finback",
-            description="用于原版 Qwen Image 2.1 Turbo、CFG 1。同一参考图和指令连续换种子时复用前缀。",
+            description="用于原版 Qwen Image 2.1 Turbo、CFG 1。文生图固定提示词或编辑时固定参考图和指令，连续换种子时复用前缀。",
             inputs=[
                 io.Model.Input("model"),
-                io.Combo.Input("mode", options=["auto", *_PLACEMENT], default="auto",
-                               tooltip="auto 使用原生缓存。cpu 保留原精度，cpu_int8 节约系统内存，gpu_int4 占用额外显存，低位模式可能改变图像。"),
+                io.Combo.Input("mode", options=["auto", *_PLACEMENT, "cpu_fused"], default="auto",
+                               tooltip="cpu 或 gpu 保留原精度前缀。cpu_fused 同时尝试 1024 方图的 INT8 门控融合，需要关闭 Comfy 内存编译器。cpu_int8 和 gpu_int4 可减小缓存，低位模式可能改变图像。"),
             ],
             outputs=[io.Model.Output()],
         )
@@ -144,5 +149,13 @@ class FinbackQwenReuse(io.ComfyNode):
             logging.info("[Finback] Prefix reuse requires an unpatched CUDA Qwen Image 2.1 model.")
             return io.NodeOutput(model)
         patched = model.clone()
+        if mode == "cpu_fused":
+            mode = "cpu"
+            try:
+                from .qwen_fused import install
+                install(patched)
+            except (ImportError, AttributeError, RuntimeError, OSError, TypeError) as exc:
+                logging.warning("[Finback] Qwen fusion unavailable. Using CPU prefix only: %s", exc)
+                patched = model.clone()
         _reuse_prefix(patched, mode)
         return io.NodeOutput(patched)

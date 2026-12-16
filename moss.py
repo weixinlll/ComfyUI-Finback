@@ -1,6 +1,34 @@
 """Euler grids for MOSS Image SFT with the four-step distillation adapter."""
+import logging
+
 import comfy.samplers
 from comfy_api.latest import io
+
+
+class FinbackMossFusion(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="FinbackMossFusion",
+            display_name="Finback · MOSS 投影融合（实验）",
+            category="Finback",
+            description="MOSS Image SFT INT8 ConvRot 单张文生图。需 CUDA 和 --disable-comfy-compiler。",
+            inputs=[io.Model.Input("model")],
+            outputs=[io.Model.Output()],
+        )
+
+    @classmethod
+    def execute(cls, model):
+        if model.model.model_config.unet_config.get("image_model") != "moss_image":
+            raise ValueError("请选择 MOSS Image SFT。")
+        patched = model.clone()
+        try:
+            from .moss_fused import install
+            install(patched)
+        except (ImportError, AttributeError, RuntimeError, OSError, TypeError) as exc:
+            logging.warning("[Finback] MOSS fusion unavailable. Using native blocks: %s", exc)
+            return io.NodeOutput(model)
+        return io.NodeOutput(patched)
 
 
 class FinbackMossSigmas(io.ComfyNode):

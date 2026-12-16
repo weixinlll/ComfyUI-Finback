@@ -128,8 +128,90 @@ def write_json(path, data):
     stage.replace(path)
 
 
+def edge_strength(image, background):
+    gray = image[..., :3] @ np.array([.299, .587, .114], dtype=np.float32)
+    if image.shape[2] == 4:
+        alpha = image[..., 3].astype(np.float32) / 255
+        gray = gray * alpha + background * (1 - alpha)
+    dx = np.diff(gray, axis=1)
+    dy = np.diff(gray, axis=0)
+    return float(np.sqrt(((dx * dx).sum(dtype=np.float64) + (dy * dy).sum(dtype=np.float64))
+                         / max(1, dx.size + dy.size)))
+
+
+def subject_metrics(image, reference, similarity):
+    """Weight local SSIM by the union of visible pixels, including missed and extra regions."""
+    if image.shape[2] == reference.shape[2] == 3:
+        a, b = [np.asarray(Image.fromarray(x).convert("L")) for x in (image, reference)]
+        return float(similarity(a, b, data_range=255)), 1.0
+    a, b = [Image.fromarray(x).convert("RGBA") for x in (image, reference)]
+    masks = [x.getchannel("A") for x in (a, b)]
+    union = np.maximum(*masks)
+    mass = union.sum(dtype=np.float64)
+    if not mass:
+        return 1.0, 1.0
+    overlap = np.minimum(*masks).sum(dtype=np.float64) / mass
+    worst = 1.0
+    for background in (0, 255):
+        gray = []
+        for source, mask in zip((a, b), masks):
+            canvas = Image.new("RGB", source.size, (background,)*3)
+            canvas.paste(source, mask=mask)
+            gray.append(np.asarray(canvas.convert("L")))
+        _, field = similarity(*gray, data_range=255, full=True)
+        worst = min(worst, float(np.average(field, weights=union)))
+    return worst, float(overlap)
+
+
+def frame_metrics(frames, references, similarity=None, measure_edges=False, measure_subject=False,
+                  measure_transparency=False):
+    result = {"mae": 0.0, "max_alpha_error": 0, "alpha_mae": 0.0}
+    for img, ref in zip(frames, references, strict=True):
+        if img.shape[:2] != ref.shape[:2]:
+            raise ValueError("Candidate image size differs from the reference")
+        rgb, target = img[..., :3], ref[..., :3]
+        error = float(np.abs(rgb.astype(np.float32) - target).mean() / 255)
+        result["mae"] = max(result["mae"], error)
+        if measure_transparency:
+            # A fully transparent canvas has no subject. Require visible content too.
+            fraction = 0.
+            if img.shape[2] == 4 and img[..., 3].max() > 8:
+                fraction = float(np.mean(img[..., 3] <= 8))
+            result["transparent_fraction"] = min(result.get("transparent_fraction", 1.), fraction)
+        if measure_edges:
+            backgrounds = (0, 255) if img.shape[2] == 4 or ref.shape[2] == 4 else (0,)
+            for background in backgrounds:
+                strength = edge_strength(ref, background)
+                ratio = min(1.0, edge_strength(img, background) / strength) if strength else 1.0
+                result["edge_retention"] = min(result.get("edge_retention", 1.0), ratio)
+        if img.shape[2] == 4 or ref.shape[2] == 4:
+            # RGB images are fully opaque. Subtract in signed space.
+            alpha = img[..., 3].astype(np.int16) if img.shape[2] == 4 else 255
+            expected = ref[..., 3].astype(np.int16) if ref.shape[2] == 4 else 255
+            delta = np.abs(alpha - expected)
+            result["max_alpha_error"] = max(result["max_alpha_error"], int(delta.max()))
+            result["alpha_mae"] = max(result["alpha_mae"], float(delta.mean()))
+        if measure_subject:
+            subject, overlap = subject_metrics(img, ref, similarity)
+            result["subject_ssim"] = min(result.get("subject_ssim", 1.0), subject)
+            result["alpha_iou"] = min(result.get("alpha_iou", 1.0), overlap)
+        if similarity is not None:
+            a = np.asarray(Image.fromarray(target).convert("L"))
+            b = np.asarray(Image.fromarray(rgb).convert("L"))
+            result["ssim"] = min(result.get("ssim", 1.0), float(similarity(a, b, data_range=255)))
+    return result
+
+
 def meets_limits(run, plan):
     if run["max_mae"] > plan["max_mae"]:
+        return False
+    if "max_alpha_error" in plan and run.get("max_alpha_error", 256) > plan["max_alpha_error"]:
+        return False
+    if "min_edge_ratio" in plan and run.get("min_edge_ratio", -1) < plan["min_edge_ratio"]:
+        return False
+    if "min_subject_ssim" in plan and run.get("min_subject_ssim", -2) < plan["min_subject_ssim"]:
+        return False
+    if "min_transparent_fraction" in plan and run.get("min_transparent_fraction", -1) < plan["min_transparent_fraction"]:
         return False
     if plan.get("min_ssim") is not None and run["min_ssim"] < plan["min_ssim"]:
         return False
@@ -194,10 +276,12 @@ class Comfy:
         frames = []
         for image in row.get("frames", [row["image"]]):
             content = self.read("/view?" + urlencode(image))
-            rgb = np.asarray(Image.open(io.BytesIO(content)).convert("RGB"))
-            if rgb.std() < 1.0:
+            with Image.open(io.BytesIO(content)) as decoded:
+                alpha = "A" in decoded.getbands() or "transparency" in decoded.info
+                pixels = np.asarray(decoded.convert("RGBA" if alpha else "RGB"))
+            if pixels[..., :3].std() < 1.0:
                 raise RuntimeError("Image is nearly constant. Check the model and VAE precision.")
-            frames.append(rgb)
+            frames.append(pixels)
         return frames
 
     def burst(self, graph, seed_node, total, sampler, decode, output, read_vram):
@@ -246,8 +330,8 @@ def main():
                         help="Compare late AdaLN/GELU fusion on and off for the Anima INT8 template")
     parser.add_argument("--kv-dtypes", nargs="+", choices=["default", "int8", "int4"], default=[],
                         help="Storage precision for QwenImage21Cache")
-    parser.add_argument("--reuse", nargs="+", choices=["cpu", "cpu_int8", "gpu_int4"], default=[],
-                        help="Compare persistent Qwen 2.1 edit prefix caches across seeds")
+    parser.add_argument("--reuse", nargs="+", choices=["cpu", "cpu_fused", "cpu_int8", "gpu_int4", "gpu"], default=[],
+                        help="Compare persistent Qwen 2.1 text or edit prefix caches across seeds")
     parser.add_argument("--steps", nargs="+", type=int, default=[])
     parser.add_argument("--trajectories", nargs="+", choices=["original", "refined"], default=[],
                         help="Compare original and corrected six/seven-step Anima trajectories")
@@ -255,13 +339,16 @@ def main():
                         help="Last noise levels for three-step FinbackMossSigmas")
     parser.add_argument("--group-sizes", nargs="+", type=int, choices=range(1, 9), default=[],
                         help="Compare H3 Image group sizes against single requests for the same seeds")
-    parser.add_argument("--guidance", nargs="+", choices=["full", "quality", "fast"], default=[],
-                        help="Negative conditioning variants for FinbackSD15Sampler")
+    parser.add_argument("--guidance", nargs="+", choices=["full", "quality", "fast", "joint32"], default=[],
+                        help="Guidance variants for FinbackSD15Sampler or FinbackMossSFTSampler")
     parser.add_argument("--repeats", type=int, default=3)
     destination = parser.add_mutually_exclusive_group()
     destination.add_argument("--resume", type=Path, help="Resume a previous results folder on this server")
     destination.add_argument("--output", type=Path, help="Create a new run folder at this path")
     destination.add_argument("--reselect", type=Path, help="Re-evaluate a results folder offline using its original limits")
+    destination.add_argument("--export-history", type=Path, metavar="RUN_DIR",
+                             help="Write anonymous history.json offline in a completed run directory")
+    parser.add_argument("--history", type=Path, nargs="+", help="Prioritize measured options from exported history files")
     parser.add_argument("--within-percent", type=float,
                         help="For --reselect, allow this much extra time for a closer reference match (default 2)")
     parser.add_argument("--gpu", type=int, default=0, help="NVML device index")
@@ -271,20 +358,44 @@ def main():
     parser.add_argument("--prefer", choices=["speed", "memory", "ram"], default="speed",
                         help="Minimize median time or peak VRAM, or maximize remaining system RAM")
     parser.add_argument("--tiles", type=int, nargs="+", default=[], help="VAE tile sizes, 0 for full decode")
-    parser.add_argument("--decoders", nargs="+", choices=["native", "spatial", "fused"], default=[],
-                        help="Single-image VAE backends for Anima and Qwen Image 2.1")
+    parser.add_argument("--decoders", nargs="+", choices=["native", "spatial", "fused", "polyphase", "balanced", "fast"], default=[],
+                        help="Anima or Qwen 2.1: native, spatial, fused, polyphase. MOSS 1024 square: native, polyphase. H3 640x384x124: native, balanced, fast.")
     parser.add_argument("--max-mae", type=float, default=0.02, help="Maximum per-image RGB MAE on [0,1]")
+    parser.add_argument("--max-alpha-error", type=int, help="Maximum absolute alpha difference at any pixel (0 to 255)")
+    parser.add_argument("--min-edge-ratio", type=float, help="Minimum per-frame RMS luminance gradient relative to reference (0 to 1)")
     parser.add_argument("--min-ssim", type=float, help="Minimum per-image luminance SSIM (requires scikit-image)")
+    parser.add_argument("--min-subject-ssim", type=float, help="Minimum SSIM weighted by visible coverage on black and white backgrounds")
+    parser.add_argument("--min-transparent-fraction", type=float,
+                        help="Require visible content and this fraction of pixels with alpha <= 8 per image")
     args = parser.parse_args()
+    if args.min_transparent_fraction is not None:
+        if not 0 < args.min_transparent_fraction < 1:
+            parser.error("Use min-transparent-fraction strictly between 0 and 1")
+        if args.reselect or args.export_history:
+            parser.error("Set --min-transparent-fraction during measurement. Offline operations use the recorded limits.")
+    if args.min_edge_ratio is not None:
+        if not 0 <= args.min_edge_ratio <= 1:
+            parser.error("Use min-edge-ratio from 0 to 1")
+        if args.reselect or args.export_history:
+            parser.error("Set --min-edge-ratio during measurement. Offline operations use the recorded limits.")
+    if args.max_alpha_error is not None:
+        if not 0 <= args.max_alpha_error <= 255:
+            parser.error("Use max-alpha-error from 0 to 255")
+        if args.reselect or args.export_history:
+            parser.error("Set --max-alpha-error during measurement. Offline operations use the recorded limits.")
     if args.within_percent is not None and (not args.reselect or not 0 <= args.within_percent <= 100):
         parser.error("Use --within-percent 0 to 100 with --reselect")
-    if args.min_ssim is not None:
-        if not -1 <= args.min_ssim <= 1:
-            parser.error("Use min-ssim from -1 to 1")
+    if args.min_subject_ssim is not None and (args.reselect or args.export_history):
+        parser.error("Set --min-subject-ssim during measurement. Offline operations use the recorded limits.")
+    if args.min_ssim is not None or args.min_subject_ssim is not None:
+        if any(x is not None and not -1 <= x <= 1 for x in (args.min_ssim, args.min_subject_ssim)):
+            parser.error("Use SSIM limits from -1 to 1")
         try:
             from skimage.metrics import structural_similarity
         except ImportError:
-            parser.error("--min-ssim requires scikit-image in the environment running tune.py")
+            parser.error("SSIM requires scikit-image in the environment running tune.py")
+    else:
+        structural_similarity = None
     if args.repeats < 1 or not 0 <= args.max_mae <= 1:
         parser.error("Use repeats >= 1 and max-mae from 0 to 1")
     if any(n < 1 for n in args.steps) or any(t and not 256 <= t <= 4096 for t in args.tiles):
@@ -292,8 +403,27 @@ def main():
     graph = json.loads(args.workflow.read_text(encoding="utf-8-sig"))
     if "nodes" in graph:
         parser.error("Export the workflow in API format")
+    if args.history and (args.reselect or args.export_history):
+        parser.error("--history is for live measurements")
+    if args.export_history or args.history:
+        if __package__:
+            from . import tune_history
+        else:
+            import tune_history
+    if args.export_history:
+        previous = json.loads((args.export_history / "results.json").read_text(encoding="utf-8"))
+        if previous["plan"]["workflow_sha256"] != hashlib.sha256(args.workflow.read_bytes()).hexdigest():
+            parser.error("Use the exact API template that produced these measurements")
+        path = args.export_history / "history.json"
+        try:
+            tune_history.export(path, graph, previous)
+        except (ValueError, FileExistsError) as exc:
+            parser.error(str(exc))
+        print(path)
+        return
     patch = find_node(graph, "FinbackAccelerator")
-    sampler = find_node(graph, ("KSampler", "FinbackAnimaSampler", "SamplerCustom", "SamplerCustomAdvanced", "FinbackSD15Sampler"))
+    fixed_guidance = ("FinbackSD15Sampler", "FinbackMossSFTSampler")
+    sampler = find_node(graph, ("KSampler", "FinbackAnimaSampler", "SamplerCustom", "SamplerCustomAdvanced", *fixed_guidance))
     kind = graph[sampler]["class_type"]
     loader = None
     if args.anima_recipes:
@@ -304,20 +434,33 @@ def main():
         parser.error("--protect requires FinbackAnimaSampler and values between 0 and 10")
     if args.fusion and kind != "FinbackAnimaSampler":
         parser.error("--fusion requires FinbackAnimaSampler")
-    if kind != "FinbackSD15Sampler" and args.guidance:
-        parser.error("--guidance requires FinbackSD15Sampler")
-    if kind == "FinbackSD15Sampler" and args.steps:
-        parser.error("FinbackSD15Sampler uses 20 Euler steps. Omit --steps.")
+    if kind not in fixed_guidance and args.guidance:
+        parser.error("--guidance requires FinbackSD15Sampler or FinbackMossSFTSampler")
+    if "joint32" in args.guidance and kind != "FinbackMossSFTSampler":
+        parser.error("joint32 requires FinbackMossSFTSampler")
+    if kind in fixed_guidance and args.steps:
+        parser.error(f"{kind} uses a fixed schedule. Omit --steps.")
     if kind == "FinbackAnimaSampler" and any(not 4 <= n <= 10 for n in args.steps):
         parser.error("Anima Turbo requires 4 to 10 steps")
-    decode = find_node(graph, ("VAEDecode", "VAEDecodeTiled", "FinbackDecode"))
-    output = find_node(graph, "SaveImage")
+    decode = find_node(graph, ("VAEDecode", "VAEDecodeTiled", "FinbackDecode", "FinbackH3SpatialDecode"))
+    output = find_node(graph, ("SaveImage", "FinbackSavePNG"))
     config = graph[sampler]["inputs"]
     step_node = sampler
     seed_node, seed_name = sampler, "seed"
+    qwen_bands = False
     if kind in ("SamplerCustom", "SamplerCustomAdvanced"):
         step_node = config["sigmas"][0]
-        if graph[step_node]["class_type"] == "FinbackQwenSigmas":
+        schedule_node = graph[step_node]
+        if (schedule_node["class_type"] == "FinbackCalibratedFlow"
+                and schedule_node["inputs"]["mode"] in ("band4", "band5")):
+            if args.steps:
+                parser.error("Qwen band4 and band5 use fixed schedules. Omit --steps.")
+            if (kind != "SamplerCustomAdvanced" or config["sampler"] != [step_node, 0]
+                    or config["sigmas"] != [step_node, 1]
+                    or schedule_node["inputs"]["model"] != graph[config["guider"][0]]["inputs"]["model"]):
+                parser.error("Connect both FinbackCalibratedFlow outputs to SamplerCustomAdvanced and share its model with the guider")
+            qwen_bands = True
+        elif schedule_node["class_type"] == "FinbackQwenSigmas":
             if any(not 5 <= n <= 9 for n in args.steps):
                 parser.error("Qwen Image 2.1 Turbo requires 5 to 9 steps")
         elif graph[step_node]["class_type"] == "SDTurboScheduler":
@@ -346,9 +489,8 @@ def main():
     cache = model[0] if cache_kind in ("QwenImage21Cache", "FinbackQwenReuse") else None
     if args.kv_dtypes and cache_kind != "QwenImage21Cache":
         parser.error("--kv-dtypes requires QwenImage21Cache before the guider")
-    if args.reuse and (not cache or graph[step_node]["class_type"] != "FinbackQwenSigmas"
-                       or not graph[step_node]["inputs"].get("edit")):
-        parser.error("--reuse requires a Qwen Image 2.1 edit template with a cache node")
+    if args.reuse and (not cache or not (qwen_bands or graph[step_node]["class_type"] == "FinbackQwenSigmas")):
+        parser.error("--reuse requires a Qwen Image 2.1 template with a cache node")
     if cache or graph[model[0]]["class_type"] in ("ModelSamplingAuraFlow", "ModelSamplingSD3"):
         model = graph[model[0]]["inputs"]["model"]
     latent = graph[config["latent_image"][0]]
@@ -380,7 +522,7 @@ def main():
         frame_count *= seed_stride
     if (model != [patch, 0] or graph[decode]["inputs"]["samples"] != [sampler, 0]
             or graph[output]["inputs"]["images"] != [decode, 0]):
-        parser.error("Connect Finback to the sampler, then VAE decode and SaveImage")
+        parser.error("Connect Finback to the sampler, then VAE decode and SaveImage or FinbackSavePNG")
     seed = graph[seed_node]["inputs"][seed_name]
     initial_steps = graph[step_node]["inputs"].get("steps", 0)
     if not isinstance(seed, int) or not isinstance(initial_steps, int):
@@ -434,7 +576,10 @@ def main():
         if tile != original_tile or decoder != initial_decoder:
             vae = candidate[decode]
             vae["inputs"] = {key: vae["inputs"][key] for key in ("samples", "vae")}
-            if decoder != "native":
+            if decoder in ("balanced", "fast"):
+                vae["class_type"] = "FinbackH3SpatialDecode"
+                vae["inputs"]["mode"] = decoder
+            elif decoder != "native":
                 vae["class_type"] = "FinbackDecode"
                 vae["inputs"].update(mode=decoder, tile_size=tile)
             elif tile:
@@ -472,7 +617,8 @@ def main():
     allowed = mode_info["options"]
     if "finback_backends" in mode_info:
         registered = mode_info["finback_backends"]
-        available = ["quality", "auto", "native", "h3_sol", "h3_reuse24", "h3_reuse", *registered]
+        available = ["quality", "auto", "native", "h3_sol", "h3_reuse24", "h3_reuse",
+                     "h3_fused", "h3_fused_split", "h3_fused_reuse", *registered]
         if "comfy_kitchen_int8" in registered:
             available.append("zimage_late")
         allowed = [m for m in allowed if m in available]
@@ -484,9 +630,27 @@ def main():
         parser.error("VRAM selection requires a local NVIDIA server, pynvml and a valid GPU index")
     if (args.min_free_ram_mib is not None or args.prefer == "ram") and server.read_ram is None:
         parser.error("System RAM selection requires psutil on the ComfyUI host")
-    schedule = graph[step_node]["class_type"]
-    if args.decoders and schedule not in ("FinbackAnimaSampler", "FinbackQwenSigmas"):
-        parser.error("--decoders requires the Anima or Qwen template")
+    schedule = "FinbackQwenSigmas" if qwen_bands else graph[step_node]["class_type"]
+    if args.decoders or graph[decode]["class_type"] == "FinbackH3SpatialDecode":
+        requested_decoders = {initial_decoder, *args.decoders}
+        if latent["class_type"] == "EmptyMiniMaxH3LatentAV":
+            shape = tuple(latent["inputs"].get(key) for key in ("width", "height", "length"))
+            if shape != (640, 384, 124) or seed_stride != 1 or original_tile or args.tiles:
+                parser.error("H3 spatial decoding needs one 640x384x124 clip without --tiles")
+            if requested_decoders - {"native", "balanced", "fast"}:
+                parser.error("H3 video supports --decoders native balanced fast")
+            if requested_decoders - {"native"} and (not device or device[0]["type"] != "cuda"):
+                parser.error("H3 spatial decoding needs a CUDA device")
+        elif schedule in ("FinbackMossSigmas", "FinbackMossSFTSampler"):
+            if requested_decoders - {"native", "polyphase"}:
+                parser.error("MOSS supports --decoders native polyphase")
+            shape = tuple(latent["inputs"].get(key) for key in ("width", "height", "batch_size"))
+            if "polyphase" in requested_decoders and (shape != (1024, 1024, 1) or original_tile or any(args.tiles) or not nvidia):
+                parser.error("MOSS polyphase requires a single 1024 square image on NVIDIA CUDA with whole-image decoding")
+        elif schedule not in ("FinbackAnimaSampler", "FinbackQwenSigmas"):
+            parser.error("--decoders requires an Anima, MOSS, Qwen or H3 video template")
+        elif requested_decoders - {"native", "spatial", "fused", "polyphase"}:
+            parser.error("Anima and Qwen support --decoders native spatial fused polyphase")
     if args.modes is None:
         args.modes = default_modes(device, schedule, allowed)
     if args.reference_mode:
@@ -494,8 +658,8 @@ def main():
     requested = {graph[patch]["inputs"]["mode"], *args.modes}
     if "zimage_late" in requested and schedule != "FinbackZImageSigmas":
         parser.error("Use zimage_late with the Z-Image Turbo template")
-    reuse_modes = {"h3_reuse24", "h3_reuse"}
-    if requested.intersection(reuse_modes | {"h3_sol"}) and (
+    reuse_modes = {"h3_reuse24", "h3_reuse", "h3_fused_reuse"}
+    if requested.intersection(reuse_modes | {"h3_sol", "h3_fused", "h3_fused_split"}) and (
             latent["class_type"] != "EmptyMiniMaxH3LatentAV" or seed_stride != 1):
         parser.error("Use H3 video modes with the single-clip MiniMax H3 text-to-video template")
     if requested.intersection(reuse_modes) and (
@@ -508,7 +672,7 @@ def main():
     initial_fuse = config.get("fuse", False)
     if args.protect and "auto" not in requested and not (initial_fuse or args.fusion):
         parser.error("--protect requires auto attention or Anima fusion")
-    initial_guide = config["mode"] if kind == "FinbackSD15Sampler" else None
+    initial_guide = config["mode"] if kind in fixed_guidance else None
     initial_kv = graph[cache]["inputs"]["dtype"] if cache_kind == "QwenImage21Cache" else None
     initial_reuse = graph[cache]["inputs"]["mode"] if cache_kind == "FinbackQwenReuse" else None
     initial_cache = (initial_kv, initial_reuse)
@@ -544,11 +708,24 @@ def main():
         plan["reference_mode"] = args.reference_mode
     if args.min_ssim is not None:
         plan["min_ssim"] = args.min_ssim
+    if args.max_alpha_error is not None:
+        plan["max_alpha_error"] = args.max_alpha_error
+    if args.min_edge_ratio is not None:
+        plan["min_edge_ratio"] = args.min_edge_ratio
+    if args.min_subject_ssim is not None:
+        plan["min_subject_ssim"] = args.min_subject_ssim
+    if args.min_transparent_fraction is not None:
+        plan["min_transparent_fraction"] = args.min_transparent_fraction
     if args.group_sizes:
         plan["burst_images"] = seed_stride
     folder = args.resume or args.output or args.workflow.parent / time.strftime("finback-%Y%m%d-%H%M%S")
     result_path = folder / "results.json"
     report = {"plan": plan, "runs": []}
+    axes = (recipes, modes, schedules, tiles, guides, caches, guards, decoders, fusions, group_sizes)
+    try:
+        combinations = tune_history.ordered(args.history, graph, plan, axes) if args.history else itertools.product(*axes)
+    except (ValueError, TypeError, KeyError, IndexError, OSError) as exc:
+        parser.error(f"Invalid tuning history: {exc}")
     references = []
     def score(result):
         if args.prefer == "memory":
@@ -573,7 +750,7 @@ def main():
             best = score(report["best"])
     else:
         folder.mkdir()
-    for parts in itertools.product(recipes, modes, schedules, tiles, guides, caches, guards, decoders, fusions, group_sizes):
+    for parts in combinations:
         recipe, mode, (count, sigma, trajectory), tile, guide, (kv, reuse), protect, decoder, fuse, group_size = parts
         selection = (recipe, mode, count, tile, guide, (kv, reuse), protect, decoder, fuse, sigma, group_size, trajectory)
         if selection in completed:
@@ -641,19 +818,10 @@ def main():
             if selection == baseline:
                 references.append(frames)
             row["seed"] = params[seed_name]
-            errors = []
-            similarity = []
-            for img, ref in zip(frames, references[i], strict=True):
-                if img.shape != ref.shape:
-                    raise ValueError("Candidate image size differs from the reference")
-                errors.append(float(np.abs(img.astype(np.float32) - ref).mean() / 255))
-                if args.min_ssim is not None:
-                    a = np.asarray(Image.fromarray(ref).convert("L"))
-                    b = np.asarray(Image.fromarray(img).convert("L"))
-                    similarity.append(float(structural_similarity(a, b, data_range=255)))
-            row["mae"] = max(errors)
-            if args.min_ssim is not None:
-                row["ssim"] = min(similarity)
+            row.update(frame_metrics(frames, references[i], structural_similarity,
+                                     measure_edges=args.min_edge_ratio is not None,
+                                     measure_subject=args.min_subject_ssim is not None,
+                                     measure_transparency=args.min_transparent_fraction is not None))
             rows.append(row)
         if len(rows) != args.repeats:
             continue
@@ -680,6 +848,15 @@ def main():
             summary["fuse"] = fuse
         if args.min_ssim is not None:
             summary["min_ssim"] = min(row["ssim"] for row in rows)
+        if args.min_edge_ratio is not None:
+            summary["min_edge_ratio"] = min(row["edge_retention"] for row in rows)
+        if args.min_subject_ssim is not None:
+            summary["min_subject_ssim"] = min(row["subject_ssim"] for row in rows)
+            summary["min_alpha_iou"] = min(row["alpha_iou"] for row in rows)
+        if args.min_transparent_fraction is not None:
+            summary["min_transparent_fraction"] = min(row["transparent_fraction"] for row in rows)
+        summary["max_alpha_error"] = max(row["max_alpha_error"] for row in rows)
+        summary["max_alpha_mae"] = max(row["alpha_mae"] for row in rows)
         report["runs"].append(summary)
         extra = f"protect={protect} fuse={fuse}" if protect is not None else guide or kv or reuse or ""
         if recipe:
@@ -698,7 +875,7 @@ def main():
             save["filename_prefix"] = graph[output]["inputs"]["filename_prefix"]
             write_json(folder / "selected.api.json", candidate)
         write_json(result_path, report)
-    print(folder, report.get("best", "No candidate met both limits"))
+    print(folder, report.get("best", "No candidate met all limits"))
 
 
 if __name__ == "__main__":
