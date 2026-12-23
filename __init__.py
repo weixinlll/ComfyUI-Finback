@@ -4,9 +4,14 @@ from comfy_api.latest import ComfyExtension, io
 
 from .attention import AttentionRouter, MODES, registered_backends
 from .anima import FinbackAnimaSampler
+from .auto_anima import FinbackAutoAnima
+from .ahead import FinbackH3Text, FinbackH3Keyframe, FinbackH3Reference
+from .auto import (FinbackAutoText, FinbackEmptyQwen, FinbackAutoVideo, FinbackAutoEdit,
+                   FinbackAutoMoss, FinbackEditGuider)
 from .branch import FinbackCandidates, FinbackChoose, FinbackEulerFinish, FinbackEulerPreview, FinbackQwenBandPreview
 from .thumbnail import weight_path
 from .decode import FinbackDecode
+from .edit import FinbackLocalEdit, FinbackLocalEditPair, FinbackLocalTextPair
 from .flow import FinbackCalibratedFlow
 from .h3 import FinbackH3ImageBatch, FinbackH3VideoPair, reuse_video_blocks, sparse_video
 from .h3_fast import FinbackH3FastVideo, checkpoint as h3_engine_checkpoint
@@ -15,13 +20,18 @@ from .h3_stream import FinbackH3Stream
 from .live import FinbackAnimaLoader
 from .moss import FinbackMossFusion, FinbackMossSigmas
 from .moss_guidance import FinbackMossSFTSampler
-from .prompt import FinbackCachedPair, FinbackPromptCache, FinbackPromptPair
+from .prompt import (FinbackCachedPair, FinbackPromptCache, FinbackPromptPair,
+                     FinbackAutoLocal, FinbackQwenPositive)
 from .proof import FinbackProofs, FinbackShortlist, WEIGHTS, proof_path
 from .qwen import FinbackQwenReuse, FinbackQwenSigmas
 from .sd import FinbackSD15Sampler
 from .save_png import FinbackSavePNG
+from .schedule import FinbackCFGSchedule
+from .single import FinbackSingleSampler
 from .video import FinbackSilentVideo
 from .zimage import FinbackZImageSigmas, install_late_attention
+
+WEB_DIRECTORY = "./web"
 
 
 class FinbackAccelerator(io.ComfyNode):
@@ -103,12 +113,22 @@ class FinbackFreshLatent(io.ComfyNode):
 
 class FinbackExtension(ComfyExtension):
     async def get_node_list(self):
+        from nodes import NODE_CLASS_MAPPINGS
+
         nodes = [FinbackAccelerator, FinbackAnimaSampler, FinbackQwenSigmas, FinbackQwenReuse, FinbackZImageSigmas,
                 FinbackSD15Sampler, FinbackDecode, FinbackAnimaLoader, FinbackPromptCache, FinbackPromptPair,
                 FinbackCachedPair, FinbackH3ImageBatch,
                 FinbackH3VideoPair, FinbackH3SpatialDecode, FinbackH3Stream, FinbackMossSigmas, FinbackMossFusion,
                 FinbackMossSFTSampler, FinbackFreshLatent, FinbackSilentVideo,
                 FinbackEulerPreview, FinbackEulerFinish, FinbackQwenBandPreview, FinbackCalibratedFlow, FinbackSavePNG]
+        nodes.extend([FinbackSingleSampler, FinbackAutoLocal, FinbackQwenPositive,
+                      FinbackAutoText, FinbackEmptyQwen, FinbackAutoVideo, FinbackAutoEdit,
+                      FinbackAutoMoss, FinbackLocalEdit, FinbackLocalEditPair, FinbackLocalTextPair,
+                      FinbackEditGuider, FinbackCFGSchedule, FinbackH3Text, FinbackAutoAnima])
+        if "MiniMaxH3ImageToVideo" in NODE_CLASS_MAPPINGS:
+            nodes.append(FinbackH3Keyframe)
+        if "MiniMaxH3ReferenceToVideo" in NODE_CLASS_MAPPINGS:
+            nodes.append(FinbackH3Reference)
         if h3_engine_checkpoint():
             nodes.append(FinbackH3FastVideo)
         if any(weight_path(name).is_file() for name in ("moss", "qwen")):

@@ -1,12 +1,31 @@
 # ComfyUI-Finback
 
-**让你自己的模型、分辨率和显卡决定加速方案。** Finback 提供一个可接入现有工作流的注意力节点、一组模型专用优化，以及一个用生成结果选配置的本地调优工具。
+Finback 可以在原工作流排队时自动匹配加速方案，也提供独立的注意力节点和本地调优工具。
 
-Finback benchmarks attention on the tensors your model actually uses. Its optional local tuner compares complete ComfyUI runs with paired seeds, image similarity and memory limits. Clone into `custom_nodes`, restart ComfyUI, and insert `FinbackAccelerator` between the last model patch and the sampler or guider. Start with `native` as the reference.
+Clone into `custom_nodes`, restart ComfyUI, refresh the browser and click **Finback · 关** to enable automatic routing for full queue submissions. Hover over the button for execution details. Approximate sampling and persistent feature caches are opt-in. For manual attention tuning, insert `FinbackAccelerator` before the sampler or guider.
 
 [加速原理与模型接法](METHODS.md) · [注意力实现](attention.py) · [整图调优](tune.py) · [配对比较](compare.py)
 
-## 测试包快速开始
+## 原工作流一键加速
+
+在 ComfyUI 的 `custom_nodes` 目录执行以下命令，重启 ComfyUI 并刷新浏览器。
+
+```sh
+git clone https://github.com/weixinlll/ComfyUI-Finback.git
+```
+
+打开能正常运行的工作流，点击画布下方的 **Finback · 关** 切到 **开**，照常完整排队。插件只修改提交副本，局部排队保留原图。将鼠标悬停在按钮上查看实际执行、缓存命中或回退情况。需要恢复原版时关闭开关并重新排队。直接调用 API 的客户端可用下方独立调优工具。
+
+| 工作流 | 自动路径及适用条件 |
+|---|---|
+| MOSS SFT 文生图 | 25 步、ER-SDE、simple、CFG 2.5，兼容时复用同一张图内的时间和文本投影。支持普通 KSampler、完整区间高级采样和部分拆分采样图 |
+| Qwen Image 2.1 | 检查文本或参考图条件。双路交错针对 8 GB 级 NVIDIA 显卡、动态显存及兼容 INT8 模型，ComfyUI 实现变化时保留原生调度 |
+| MiniMax H3 | 匹配文本和视频节点，按平台与输入条件预读或优化视频编码 |
+| Anima Turbo v1.2 | 十步近似投影需在设置中单独开启 |
+
+近似计算和跨重启缓存默认关闭。在 ComfyUI 设置中搜索 Finback 可分别开启。MOSS 和 Anima 的近似选项可能改变纹理和细线。跨重启缓存会在 ComfyUI 主机保存可能含提示词或参考图信息的特征，仅建议个人实例使用。速度和输出随设备、模型、ComfyUI 版本及工作流变化。
+
+## 可选的本地调优工具
 
 将 ZIP 中的 `ComfyUI-Finback` 文件夹解压到 `ComfyUI/custom_nodes`，重启 ComfyUI。从能正常出图的单采样、单输出工作流导出 API 格式。保持队列空闲，在插件目录用带有 Tk 的 ComfyUI Python 执行 `python quick.py`。选择工作流和偏好，点 **开始调优**。默认端口 8188。
 

@@ -1,4 +1,4 @@
-"""Encode silent sRGB image batches without a separate Torch thread pool launch per frame."""
+"""Encode sRGB image batches without a separate Torch thread pool launch per frame."""
 from fractions import Fraction
 from io import BytesIO
 
@@ -6,17 +6,17 @@ import numpy as np
 from comfy_api.latest import InputImpl, io
 
 
-def encode(images, fps, encoder):
+def encode(images, fps, encoder, audio=None):
     def frames():
         for image in images:
             rgb = image.detach().float().cpu().numpy()
             scaled = rgb * 255
             yield scaled.clip(0, 255, out=scaled).astype(np.uint8)
 
-    return encode_frames(frames(), images.shape[1:3], fps, encoder)
+    return encode_frames(frames(), images.shape[1:3], fps, encoder, audio=audio)
 
 
-def encode_frames(frames, size, fps, encoder):
+def encode_frames(frames, size, fps, encoder, *, audio=None):
     import av
     from av.video.reformatter import ColorPrimaries, ColorRange, ColorTrc, VideoReformatter
 
@@ -36,14 +36,28 @@ def encode_frames(frames, size, fps, encoder):
         else:
             stream.options = {"crf": "18"}
         color(stream.codec_context)
+        if audio is not None:
+            rate = int(audio["sample_rate"])
+            waveform = audio["waveform"][0]
+            layout = {1: "mono", 2: "stereo"}[waveform.shape[0]]
+            soundtrack = output.add_stream("aac", rate=rate, layout=layout)
         # The size, source space and output format are fixed across this video.
         converter = VideoReformatter()
-        for pixels in frames:
+        count = 0
+        for count, pixels in enumerate(frames, start=1):
             frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
             frame = converter.reformat(frame, format="yuv420p", dst_colorspace=1)
             color(frame)
             output.mux(stream.encode(frame))
         output.mux(stream.encode())
+        if audio is not None:
+            limit = (rate * count + int(fps) - 1) // int(fps)
+            samples = waveform[:, :limit].detach().float().cpu().contiguous().numpy()
+            sound = av.AudioFrame.from_ndarray(samples, format="fltp", layout=layout)
+            sound.sample_rate = rate
+            sound.pts = 0
+            output.mux(soundtrack.encode(sound))
+            output.mux(soundtrack.encode())
     buffer.seek(0)
     return InputImpl.VideoFromFile(buffer)
 

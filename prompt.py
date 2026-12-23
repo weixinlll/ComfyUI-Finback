@@ -1,4 +1,4 @@
-"""Opt-in cross-session cache for MOSS, MiniMax and Qwen Image 2.1 text conditioning."""
+"""Opt-in cross-session cache for MOSS, MiniMax, Anima and Qwen Image 2.1 text conditioning."""
 import hashlib
 import json
 import logging
@@ -15,6 +15,8 @@ import comfy.model_management
 from comfy_api.latest import io
 import comfyui_version
 import folder_paths
+
+from .compatibility import nvidia_device
 
 
 LIMIT = 64 * 1024**2
@@ -56,25 +58,51 @@ def cache_path(graph, node_id):
     encoder = graph.get_node(source)
     kind = encoder["class_type"]
     fields = dict(encoder["inputs"])
-    if slot != 0 or kind not in ("CLIPTextEncode", "MiniMaxH3ImageConditioning", "TextEncodeQwenImage21"):
+    automatic = graph.get_node(node_id)["class_type"] == "FinbackAutoLocal"
+    if automatic:
+        from comfy.cli_args import args
+        if args.multi_user or kind not in ("CLIPTextEncode", "FinbackH3Text", "FinbackAutoText"):
+            return None
+    elif kind not in ("CLIPTextEncode", "MiniMaxH3ImageConditioning", "TextEncodeQwenImage21"):
+        return None
+    if slot != 0:
         return None
     if "latent" in links:
         latent_slot = {"MiniMaxH3ImageConditioning": 1, "TextEncodeQwenImage21": 2}.get(kind)
         if latent_slot is None or links["latent"] != [source, latent_slot]:
             return None
     clip_link = fields.pop("clip")
-    return encoder_cache_path(graph, clip_link, kind, fields, "latent" in links)
+    return encoder_cache_path(graph, clip_link, kind, fields, "latent" in links, automatic)
 
 
-def encoder_cache_path(graph, clip_link, kind, fields, has_latent=False):
+def anima_encoder(path):
+    if path.suffix.lower() != ".safetensors":
+        return False
+    with safe_open(str(path), framework="pt", device="cpu") as data:
+        norm = "model.layers.0.post_attention_layernorm.weight"
+        qnorm = "model.layers.0.self_attn.q_norm.weight"
+        keys = set(data.keys())
+        return (norm in keys and qnorm in keys and data.get_slice(norm).get_shape() == [1024]
+                and data.get_slice(qnorm).get_shape() == [128])
+
+
+def encoder_cache_path(graph, clip_link, kind, fields, has_latent=False, automatic=False):
     clip, slot = clip_link
     loader = graph.get_node(clip)
     args = loader["inputs"]
     if slot != 0 or loader["class_type"] != "CLIPLoader":
         return None
-    if kind == "TextEncodeQwenImage21":
+    if kind == "FinbackH3Text":
+        if not automatic or args.get("type") != "minimax" or set(fields) != {"text"}:
+            return None
+        # Page hints only change read timing. Reuse existing native H3 entries.
+        kind = "CLIPTextEncode"
+    if kind in ("TextEncodeQwenImage21", "FinbackAutoText"):
         # Positive output, literal text only. Even a VAE-only edit path must bypass the cache.
         if args.get("type") != "qwen_image" or fields.keys() - {"prompt", "negative_prompt", "resolution"}:
+            return None
+    elif args.get("type") == "stable_diffusion":
+        if not automatic or kind != "CLIPTextEncode" or set(fields) != {"text"}:
             return None
     elif args.get("type") not in ("moss_image", "minimax"):
         return None
@@ -84,9 +112,21 @@ def encoder_cache_path(graph, clip_link, kind, fields, has_latent=False):
     if not isinstance(text, str) or "embedding:" in text.lower():
         return None
     path = Path(folder_paths.get_full_path_or_raise("text_encoders", args["clip_name"])).resolve()
+    if args.get("type") == "stable_diffusion" and not anima_encoder(path):
+        return None
     stat = path.stat()
     stamp = [str(path), stat.st_size, stat.st_mtime_ns, stat.st_ino]
     key = [1, comfyui_version.__version__, torch.__version__, stamp, args, kind, fields, has_latent]
+    if automatic:
+        from comfy.cli_args import args as config
+        device = comfy.model_management.get_torch_device()
+        if not nvidia_device(device):
+            return None
+        flags = {k: v for k, v in vars(config).items() if
+                 k.endswith("_text_enc") or "attention" in k or k in
+                 ("force_fp16", "force_fp32", "deterministic", "fp16_intermediates")}
+        key.extend(["local-v1", torch.cuda.get_device_name(device), torch.version.cuda,
+                    sorted(str(x) for x in (config.fast or [])), flags])
     name = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
     return Path(folder_paths.get_system_user_directory("finback")) / "prompts" / (name + ".safetensors")
 
@@ -111,13 +151,17 @@ def write_entry(path, conditioning, latent):
     if "pooled_output" not in meta or meta["pooled_output"] is not None:
         return
     tensors = {k: v for k, v in meta.items() if k != "pooled_output"}
-    if set(tensors) - {"minimax_token_tags", "attention_mask"}:
+    if set(tensors) - {"minimax_token_tags", "attention_mask", "t5xxl_ids", "t5xxl_weights"}:
         return
     tensors["conditioning"] = value
     if latent is not None:
         if set(latent) != {"samples"}:
             return
         tensors["samples"] = latent["samples"]
+    write_tensors(path, tensors)
+
+
+def write_tensors(path, tensors):
     if any(not torch.is_tensor(t) for t in tensors.values()) or sum(t.nbytes for t in tensors.values()) > LIMIT // 4:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -141,7 +185,7 @@ class FinbackPromptCache(io.ComfyNode):
     def define_schema(cls):
         return io.Schema(
             node_id="FinbackPromptCache", category="Finback", display_name="Finback · 复用文本条件",
-            description="跨重启复用 MOSS、MiniMax 和 Qwen Image 2.1 的纯文本编码。连接原始 CLIPLoader 和文本编码节点。Qwen 连接正向输出，H3 Image 同时接入空潜空间。缓存上限 64 MiB。",
+            description="跨重启复用 MOSS、MiniMax 和 Qwen Image 2.1 的纯文本编码。连接原始 CLIPLoader 和文本编码节点。Qwen 和 H3 Image 同时接入正向条件与空潜空间。缓存上限 64 MiB。",
             inputs=[io.Conditioning.Input("conditioning", lazy=True), io.Latent.Input("latent", optional=True, lazy=True)],
             outputs=[io.Conditioning.Output(), io.Latent.Output()],
             hidden=[io.Hidden.dynprompt, io.Hidden.unique_id],
@@ -172,14 +216,85 @@ class FinbackPromptCache(io.ComfyNode):
         hit = pending.get(graph, {}).pop(node_id, None)
         if hit is not None:
             logging.info("[Finback] Reused text conditioning for node %s", node_id)
-            return io.NodeOutput(*hit)
+            return io.NodeOutput(*hit, ui={"finback_auto": ["已从本机复用文本条件"]})
         try:
             path = cache_path(graph, node_id)
             if path:
                 write_entry(path, conditioning, latent)
         except (OSError, ValueError, SafetensorError, RuntimeError) as err:
             logging.warning("[Finback] Skipped prompt cache write: %s", err)
-        return io.NodeOutput(conditioning, latent)
+        return io.NodeOutput(conditioning, latent, ui={"finback_auto": ["文本条件沿用工作流输入"]})
+
+
+class FinbackAutoLocal(FinbackPromptCache):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="FinbackAutoLocal", category="Finback/internal", is_dev_only=True,
+            inputs=[io.Conditioning.Input("conditioning", lazy=True)],
+            outputs=[io.Conditioning.Output(), io.Latent.Output()],
+            hidden=[io.Hidden.dynprompt, io.Hidden.unique_id],
+        )
+
+
+class FinbackQwenPositive(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="FinbackQwenPositive", category="Finback", display_name="Finback · Qwen 2.1 正向文生图",
+            description="仅适用于 Qwen Image 2.1 纯文生图和 BasicGuider。正向条件接引导器，空潜空间接采样器。开启本机缓存后可跨重启和分辨率复用文本。",
+            inputs=[
+                io.Clip.Input("clip", lazy=True),
+                io.String.Input("prompt", multiline=True, dynamic_prompts=True),
+                io.Int.Input("resolution", default=1024, min=32, max=4096, step=32),
+                io.Boolean.Input("cache", default=False),
+            ],
+            outputs=[io.Conditioning.Output(display_name="positive"), io.Latent.Output(display_name="latent")],
+            hidden=[io.Hidden.dynprompt, io.Hidden.unique_id],
+        )
+
+    @classmethod
+    def _path(cls, prompt):
+        graph = cls.hidden.dynprompt
+        link = graph.get_node(cls.hidden.unique_id)["inputs"]["clip"]
+        # Resolution only affects the empty latent generated after encoding.
+        fields = {"prompt": prompt, "negative_prompt": ""}
+        return encoder_cache_path(graph, link, "TextEncodeQwenImage21", fields)
+
+    @classmethod
+    def check_lazy_status(cls, prompt, resolution, cache, clip=None):
+        if clip is not None:
+            return []
+        if cache:
+            try:
+                path = cls._path(prompt)
+                if path and path.is_file():
+                    conditioning, latent = read_entry(path)
+                    if latent is None:
+                        pending.setdefault(cls.hidden.dynprompt, {})[cls.hidden.unique_id] = conditioning
+                        return []
+            except (OSError, ValueError, SafetensorError, RuntimeError) as err:
+                logging.warning("[Finback] Re-encoding Qwen prompt: %s", err)
+        return ["clip"]
+
+    @classmethod
+    def execute(cls, prompt, resolution, cache, clip=None):
+        conditioning = pending.get(cls.hidden.dynprompt, {}).pop(cls.hidden.unique_id, None)
+        if conditioning is None:
+            tokens = clip.tokenize(prompt, images=[], keep_vision=True, prevent_empty_text=True)
+            conditioning = clip.encode_from_tokens_scheduled(tokens)
+            if cache:
+                try:
+                    path = cls._path(prompt)
+                    if path:
+                        write_entry(path, conditioning, None)
+                except (OSError, ValueError, SafetensorError, RuntimeError) as err:
+                    logging.warning("[Finback] Skipped Qwen prompt write: %s", err)
+        else:
+            logging.info("[Finback] Reused Qwen text for node %s", cls.hidden.unique_id)
+        side = resolution // 16
+        samples = torch.zeros((1, 64, side, side), device=comfy.model_management.intermediate_device())
+        return io.NodeOutput(conditioning, {"samples": samples})
 
 
 def pair_entries(graph, node_id):

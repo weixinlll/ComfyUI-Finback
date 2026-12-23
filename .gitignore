@@ -5,3 +5,6 @@
 !/conv16.cu
 !/README.md
 !/METHODS.md
+!/web/
+/web/*
+!/web/auto.js
