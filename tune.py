@@ -4,6 +4,8 @@ import hashlib
 import io
 import itertools
 import json
+import math
+import os
 import platform
 import statistics
 import subprocess
@@ -14,6 +16,11 @@ from copy import deepcopy
 from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import ProxyHandler, build_opener
+
+# The standalone client scores images while ComfyUI holds the weights.
+# On Windows, separate NumPy and SciPy BLAS pools can commit over 1 GiB.
+if __name__ == "__main__" and os.name == "nt":
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import numpy as np
 from PIL import Image
@@ -53,17 +60,27 @@ def machine(index):
     return data
 
 
-def memory_reader(index):
+def gpu_readers(index):
     try:
         import pynvml
 
         pynvml.nvmlInit()
         gpu = pynvml.nvmlDeviceGetHandleByIndex(index)
-        return lambda: pynvml.nvmlDeviceGetMemoryInfo(gpu).used // 2**20
     except (ImportError, OSError):
-        return None
+        return None, None
     except pynvml.NVMLError:
-        return None
+        return None, None
+
+    def read_mj():
+        try:
+            return pynvml.nvmlDeviceGetTotalEnergyConsumption(gpu)
+        except (AttributeError, pynvml.NVMLError):
+            return None
+
+    def read_vram():
+        return pynvml.nvmlDeviceGetMemoryInfo(gpu).used // 2**20
+
+    return read_vram, read_mj if read_mj() is not None else None
 
 
 def ram_reader():
@@ -105,6 +122,36 @@ def find_node(graph, kind):
     if len(matches) != 1:
         raise ValueError(f"Expected one {kind} node in the API workflow")
     return matches[0]
+
+
+def accelerator_node(graph, sampler):
+    """Attach native pass-through to the sampler's model path in the in-memory API graph."""
+    if any(node["class_type"] == "FinbackAccelerator" for node in graph.values()):
+        return find_node(graph, "FinbackAccelerator")
+
+    sampling = graph[sampler]["inputs"]
+    target = sampling
+    if graph[sampler]["class_type"] == "SamplerCustomAdvanced":
+        target = graph[sampling["guider"][0]]["inputs"]
+    wrappers = {"QwenImage21Cache", "FinbackQwenReuse", "FinbackMossFusion",
+                "ModelSamplingAuraFlow", "ModelSamplingSD3"}
+    source = target.get("model")
+    if not isinstance(source, list) or len(source) != 2 or source[0] not in graph:
+        raise ValueError("Connect a model to the sampler or its guider")
+    if graph[source[0]]["class_type"] in wrappers:
+        target = graph[source[0]]["inputs"]
+        source = target["model"]
+
+    key = str(max((int(k) for k in graph if k.isdecimal()), default=0) + 1)
+    graph[key] = {"class_type": "FinbackAccelerator", "inputs": {"model": source, "mode": "native"}}
+    target["model"] = [key, 0]
+    # Some Finback schedules require the same model link as the sampler.
+    if "sigmas" in sampling:
+        schedule = graph[sampling["sigmas"][0]]
+        if (schedule["class_type"] in ("FinbackMossSigmas", "FinbackCalibratedFlow")
+                and schedule["inputs"].get("model") == source):
+            schedule["inputs"]["model"] = [key, 0]
+    return key
 
 
 def default_modes(devices, schedule, allowed):
@@ -163,10 +210,103 @@ def subject_metrics(image, reference, similarity):
     return worst, float(overlap)
 
 
+def local_contrast(image, reference, background=0):
+    """Find a missing detail, allowing a four-pixel translation in any direction."""
+    def ranges(pixels, margin):
+        source = Image.fromarray(pixels)
+        if source.mode == "RGBA":
+            canvas = Image.new("RGB", source.size, (background,) * 3)
+            canvas.paste(source, mask=source.getchannel("A"))
+            source = canvas
+        gray = np.asarray(source.convert("L"))
+        height, width = gray.shape
+        # Cover the last partial cell, including on very small images.
+        rows = max(8, (height + 3) // 4)
+        cols = max(8, (width + 3) // 4)
+        cells = np.pad(gray, ((0, rows * 4 - height), (0, cols * 4 - width)), mode="edge")
+        cells = cells.reshape(rows, 4, cols, 4)
+        def windows(values):
+            if margin:
+                values = np.pad(values, margin, mode="edge")
+            size = 2 + 2 * margin
+            return np.lib.stride_tricks.sliding_window_view(values, (size, size))
+        high = windows(cells.max((1, 3))).max((2, 3))
+        low = windows(cells.min((1, 3))).min((2, 3))
+        return high - low
+
+    def average(values):
+        # Seven overlapping 8-pixel windows on a 4-pixel grid cover 32 pixels.
+        summed = values.cumsum(0, dtype=np.int64).cumsum(1)
+        s = np.pad(summed, ((1, 0), (1, 0)))
+        return (s[7:, 7:] - s[:-7, 7:] - s[7:, :-7] + s[:-7, :-7]) / 49
+
+    target = ranges(reference, 0).astype(np.int16)
+    missing = np.maximum(target - ranges(image, 1), 0)
+    # A small luminance floor limits the effect of noise in flat backgrounds.
+    loss = average(missing) / (average(target) + 20)
+    y, x = np.unravel_index(loss.argmax(), loss.shape)
+    return 1 - float(loss[y, x]), int(x * 4), int(y * 4)
+
+
+def patch_mae(image, reference, background):
+    """Maximum visible MAE on 64px windows at stride 32, including far edges."""
+    def composite(pixels):
+        rgb = pixels[..., :3].astype(np.float32)
+        if pixels.shape[2] == 4:
+            alpha = pixels[..., 3:].astype(np.float32) / 255
+            rgb = rgb * alpha + background * (1 - alpha)
+        return rgb
+
+    def starts(length):
+        end = max(0, length - 64)
+        return np.append(np.arange(0, end, 32), end)
+
+    diff = np.abs(composite(image) - composite(reference)).mean(axis=2)
+    height, width = diff.shape
+    y = starts(height)
+    x = starts(width)
+    h, w = min(height, 64), min(width, 64)
+    # Sum rows first to keep the second prefix table small for large images.
+    rows = np.pad(diff.cumsum(axis=0, dtype=np.float64), ((1, 0), (0, 0)))
+    cols = np.pad((rows[y+h] - rows[y]).cumsum(axis=1), ((0, 0), (1, 0)))
+    errors = (cols[:, x+w] - cols[:, x]) / (h * w * 255)
+    j, i = np.unravel_index(errors.argmax(), errors.shape)
+    return float(errors[j, i]), int(x[i]), int(y[j])
+
+
+def frame_digest(frame):
+    return frame.shape, hashlib.sha256(frame).digest()
+
+
+class VideoReference:
+    """Keep pixel digests between requests and reload only differing frames."""
+
+    def __init__(self, row, frames):
+        self.images = row["frames"]
+        self.digests = [frame_digest(frame) for frame in frames]
+
+    def compare(self, server, frames):
+        for image, digest, current in zip(self.images, self.digests, frames, strict=True):
+            if frame_digest(current) == digest:
+                yield current
+                continue
+            original = server.frames({"image": image})[0]
+            if frame_digest(original) != digest:
+                raise RuntimeError("Video reference changed during calibration. Start a new run.")
+            yield original
+
+
+def keep_reference(row, frames):
+    # Single images and small bursts are cheap to retain.
+    if len(frames) > 8:
+        return VideoReference(row, frames)
+    return frames
+
+
 def frame_metrics(frames, references, similarity=None, measure_edges=False, measure_subject=False,
-                  measure_transparency=False):
+                  measure_transparency=False, measure_local=False, measure_patch=False):
     result = {"mae": 0.0, "max_alpha_error": 0, "alpha_mae": 0.0}
-    for img, ref in zip(frames, references, strict=True):
+    for index, (img, ref) in enumerate(zip(frames, references, strict=True)):
         if img.shape[:2] != ref.shape[:2]:
             raise ValueError("Candidate image size differs from the reference")
         rgb, target = img[..., :3], ref[..., :3]
@@ -178,8 +318,20 @@ def frame_metrics(frames, references, similarity=None, measure_edges=False, meas
             if img.shape[2] == 4 and img[..., 3].max() > 8:
                 fraction = float(np.mean(img[..., 3] <= 8))
             result["transparent_fraction"] = min(result.get("transparent_fraction", 1.), fraction)
+        backgrounds = (0, 255) if img.shape[2] == 4 or ref.shape[2] == 4 else (0,)
+        if measure_patch:
+            for background in backgrounds:
+                peak, x, y = patch_mae(img, ref, background)
+                if peak > result.get("patch_mae", -1):
+                    result["patch_mae"] = peak
+                    result["patch_region"] = dict(frame=index, x=x, y=y, background=background)
+        if measure_local:
+            for background in backgrounds:
+                retained, x, y = local_contrast(img, ref, background)
+                if retained < result.get("local_contrast", 2.0):
+                    result["local_contrast"] = retained
+                    result["contrast_region"] = dict(frame=index, x=x, y=y, background=background)
         if measure_edges:
-            backgrounds = (0, 255) if img.shape[2] == 4 or ref.shape[2] == 4 else (0,)
             for background in backgrounds:
                 strength = edge_strength(ref, background)
                 ratio = min(1.0, edge_strength(img, background) / strength) if strength else 1.0
@@ -203,11 +355,17 @@ def frame_metrics(frames, references, similarity=None, measure_edges=False, meas
 
 
 def meets_limits(run, plan):
+    if run.get("decoder") == "guarded" and not any(s.get("decode_path") == "tiny" for s in run["samples"]):
+        return False
     if run["max_mae"] > plan["max_mae"]:
+        return False
+    if "max_patch_mae" in plan and run.get("max_patch_mae", 2) > plan["max_patch_mae"]:
         return False
     if "max_alpha_error" in plan and run.get("max_alpha_error", 256) > plan["max_alpha_error"]:
         return False
     if "min_edge_ratio" in plan and run.get("min_edge_ratio", -1) < plan["min_edge_ratio"]:
+        return False
+    if "min_local_contrast" in plan and run.get("min_local_contrast", -1) < plan["min_local_contrast"]:
         return False
     if "min_subject_ssim" in plan and run.get("min_subject_ssim", -2) < plan["min_subject_ssim"]:
         return False
@@ -224,7 +382,7 @@ def meets_limits(run, plan):
     return True
 
 
-def near_fastest(report, percent):
+def near_fastest(report, percent, *, energy=False, prefer="speed"):
     runs = [r for r in report["runs"] if meets_limits(r, report["plan"])]
     if not runs:
         raise ValueError("No measured candidate met the original quality and memory limits")
@@ -232,7 +390,20 @@ def near_fastest(report, percent):
     limit = fastest * (1 + percent / 100)
     # Keep the time window anchored to the fastest run, even when several
     # successively slower candidates each improve the reference match.
-    finalists = (r for r in runs if r["median_s"] <= limit)
+    finalists = [r for r in runs if r["median_s"] <= limit]
+    if energy or prefer == "energy":
+        measured = [r for r in finalists if (r.get("median_gpu_j") or 0) > 0]
+        if not measured:
+            raise ValueError("No complete GPU energy measurements within the requested time window")
+        return fastest, min(measured, key=lambda r: (r["median_gpu_j"], r["median_s"]))
+    if prefer in ("memory", "ram"):
+        field = "peak_mib" if prefer == "memory" else "free_ram_mib"
+        measured = [r for r in finalists if r.get(field) is not None
+                    and all(s.get(field) is not None for s in r.get("samples", []))]
+        if not measured:
+            raise ValueError(f"No complete {field} measurements within the requested time window")
+        direction = 1 if prefer == "memory" else -1
+        return fastest, min(measured, key=lambda r: (direction * r[field], r["median_s"]))
     winner = min(finalists, key=lambda r: (-r.get("min_ssim", 0), r["max_mae"], r["median_s"]))
     return fastest, winner
 
@@ -241,6 +412,7 @@ class Comfy:
     def __init__(self, port):
         self.url = f"http://127.0.0.1:{port}"
         self.read_ram = ram_reader()
+        self.read_mj = None
         self.opener = build_opener(ProxyHandler({}))
         self.opener.addheaders = [("Content-Type", "application/json")]
 
@@ -255,8 +427,12 @@ class Comfy:
         request[key] = {"class_type": "FinbackFreshLatent", "inputs": {"latent": inputs["latent_image"]}}
         inputs["latent_image"] = [key, 0]
         with memory_samples(read_vram, self.read_ram) as (peaks, available):
+            initial_mj = self.read_mj() if self.read_mj else None
             item = self.execute(request)
+            final_mj = self.read_mj() if self.read_mj else None
         events = dict(item["status"]["messages"])
+        if "execution_interrupted" in events:
+            raise InterruptedError("ComfyUI interrupted the current request")
         if "execution_success" not in events:
             raise RuntimeError(events.get("execution_error", {}).get("exception_message", "Run interrupted"))
         cached = events.get("execution_cached", {}).get("nodes", [])
@@ -268,6 +444,13 @@ class Comfy:
             raise RuntimeError(f"Expected {frame_count} frames. Check batch size and VAE.")
         row = {"seconds": seconds, "image": images[0], "peak_mib": max(peaks, default=None),
                "free_ram_mib": min(available, default=None)}
+        if graph[decode]["inputs"].get("mode") == "guarded":
+            paths = item["outputs"].get(decode, {}).get("finback_decode", [])
+            if len(paths) != 1 or paths[0] not in ("tiny", "polyphase", "native"):
+                raise RuntimeError("Missing guarded decode decision. Update the server plugin.")
+            row["decode_path"] = paths[0]
+        if initial_mj is not None and final_mj is not None and final_mj > initial_mj:
+            row["gpu_j"] = (final_mj - initial_mj) / 1000
         if frame_count > 1:
             row["frames"] = images
         return row, self.frames(row)
@@ -300,20 +483,55 @@ class Comfy:
         peak = max((r["peak_mib"] for r in rows if r["peak_mib"] is not None), default=None)
         free = min((r["free_ram_mib"] for r in rows if r["free_ram_mib"] is not None), default=None)
         times = [r["seconds"] for r in rows]
-        return dict(seconds=sum(times), request_s=times, image=images[0], frames=images,
-                    peak_mib=peak, free_ram_mib=free), frames
+        batch = dict(seconds=sum(times), request_s=times, image=images[0], frames=images,
+                     peak_mib=peak, free_ram_mib=free)
+        if all("gpu_j" in row for row in rows):
+            batch["gpu_j"] = sum(row["gpu_j"] for row in rows)
+        return batch, frames
 
     def execute(self, graph):
         data = json.dumps({"prompt": graph}).encode()
         prompt_id = json.loads(self.read("/prompt", data))["prompt_id"]
         deadline = time.monotonic() + 1800
         while time.monotonic() < deadline:
-            time.sleep(0.25)
+            time.sleep(0.05 if self.read_mj else 0.25)
             history = json.loads(self.read("/history/" + prompt_id))
             if prompt_id in history:
                 return history[prompt_id]
         else:
             raise TimeoutError(prompt_id)
+
+
+def plugin_digest():
+    digest = hashlib.sha256()
+    for path in sorted(Path(__file__).resolve().parent.iterdir()):
+        if path.suffix in (".py", ".cu"):
+            digest.update(path.name.encode("utf-8"))
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def calibration_cost(report, seconds, gpu_j, previous):
+    """Charge the measured window once, including warmups and failed candidates."""
+    if previous is not None:
+        seconds += previous["seconds"]
+        if gpu_j is None or previous.get("gpu_j") is None:
+            gpu_j = None
+        else:
+            gpu_j += previous["gpu_j"]
+    cost = dict(seconds=seconds, gpu_j=gpu_j)
+    if previous and previous.get("incomplete"):
+        cost["incomplete"] = True
+        return cost
+    if not report.get("best"):
+        return cost
+    baseline, selected = report["runs"][0], report["best"]
+    for field, spent, metric in (("median_s", seconds, "time"), ("median_gpu_j", gpu_j, "energy")):
+        if spent is None or field not in baseline or field not in selected:
+            continue
+        saving = baseline[field] - selected[field]
+        cost[metric + "_break_even_runs"] = math.ceil(spent / saving) if saving > 0 else None
+    return cost
 
 
 def main():
@@ -327,7 +545,7 @@ def main():
     parser.add_argument("--protect", nargs="+", type=int, default=[],
                         help="Early steps to protect in Anima auto mode, from 0 to 10")
     parser.add_argument("--fusion", action="store_true",
-                        help="Compare late AdaLN/GELU fusion on and off for the Anima INT8 template")
+                        help="Compare Anima INT8 AdaLN/GELU or distilled MOSS INT8 projection fusion on and off")
     parser.add_argument("--kv-dtypes", nargs="+", choices=["default", "int8", "int4"], default=[],
                         help="Storage precision for QwenImage21Cache")
     parser.add_argument("--reuse", nargs="+", choices=["cpu", "cpu_fused", "cpu_int8", "gpu_int4", "gpu"], default=[],
@@ -341,7 +559,15 @@ def main():
                         help="Compare H3 Image group sizes against single requests for the same seeds")
     parser.add_argument("--guidance", nargs="+", choices=["full", "quality", "fast", "joint32", "mix32"], default=[],
                         help="Guidance variants for FinbackSD15Sampler or FinbackMossSFTSampler")
-    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--quick", action="store_true",
+                        help="Prioritize compatible combinations after history. Default to two configurations and two seeds.")
+    parser.add_argument("--preset", choices=["lossless", "balanced", "fast"],
+                        help="Quick local comparison with pixel-exact, tight or relaxed image limits")
+    parser.add_argument("--expected-runs", type=int,
+                        help="Estimate time over this many future executions. Small speed-only jobs can keep the input without calibration.")
+    parser.add_argument("--repeats", type=int)
+    parser.add_argument("--max-configs", type=int,
+                        help="Limit new configurations attempted this invocation, including the baseline and failures")
     destination = parser.add_mutually_exclusive_group()
     destination.add_argument("--resume", type=Path, help="Resume a previous results folder on this server")
     destination.add_argument("--output", type=Path, help="Create a new run folder at this path")
@@ -349,30 +575,85 @@ def main():
     destination.add_argument("--export-history", type=Path, metavar="RUN_DIR",
                              help="Write anonymous history.json offline in a completed run directory")
     parser.add_argument("--history", type=Path, nargs="+", help="Prioritize measured options from exported history files")
+    parser.add_argument("--local-run", type=Path, help="Reuse a matching local preset result without submitting images")
     parser.add_argument("--within-percent", type=float,
-                        help="For --reselect, allow this much extra time for a closer reference match (default 2)")
+                        help="Allow this percent over the fastest passing run for quality or the preferred resource (default 2 for --reselect)")
     parser.add_argument("--gpu", type=int, default=0, help="NVML device index")
     parser.add_argument("--profile", default="", help="Label for display mode and power settings")
     parser.add_argument("--max-vram-mib", type=int, help="Peak memory for the entire GPU")
     parser.add_argument("--min-free-ram-mib", type=int, help="Minimum available system RAM while sampling")
-    parser.add_argument("--prefer", choices=["speed", "memory", "ram"], default="speed",
-                        help="Minimize median time or peak VRAM, or maximize remaining system RAM")
+    parser.add_argument("--prefer", choices=["speed", "memory", "ram", "energy"], default="speed",
+                        help="Minimize median time, peak VRAM or median GPU joules, or maximize remaining RAM")
     parser.add_argument("--tiles", type=int, nargs="+", default=[], help="VAE tile sizes, 0 for full decode")
-    parser.add_argument("--decoders", nargs="+", choices=["native", "spatial", "fused", "polyphase", "balanced", "fast"], default=[],
-                        help="Anima or Qwen 2.1: native, spatial, fused, polyphase. MOSS 1024 square: native, polyphase. H3 640x384x124: native, balanced, fast.")
-    parser.add_argument("--max-mae", type=float, default=0.02, help="Maximum per-image RGB MAE on [0,1]")
+    parser.add_argument("--decoders", nargs="+", choices=["native", "spatial", "fused", "polyphase", "guarded", "balanced", "fast"], default=[],
+                        help="Anima or Qwen 2.1: native, spatial, fused, polyphase. MOSS 1024 square: native, polyphase, guarded (lossy, 4 steps). H3 640x384x124: native, balanced, fast.")
+    parser.add_argument("--max-mae", type=float, help="Maximum per-image RGB MAE on [0,1] (default 0.02)")
+    parser.add_argument("--lossless", action="store_true", help="Require identical RGB and alpha values for every measured frame")
+    parser.add_argument("--max-patch-mae", type=float,
+                        help="Maximum visible MAE in any 64px window at stride 32 on [0,1]")
     parser.add_argument("--max-alpha-error", type=int, help="Maximum absolute alpha difference at any pixel (0 to 255)")
     parser.add_argument("--min-edge-ratio", type=float, help="Minimum per-frame RMS luminance gradient relative to reference (0 to 1)")
+    parser.add_argument("--min-local-contrast", type=float, help="Minimum local contrast retention over 32-pixel regions (0 to 1)")
     parser.add_argument("--min-ssim", type=float, help="Minimum per-image luminance SSIM (requires scikit-image)")
     parser.add_argument("--min-subject-ssim", type=float, help="Minimum SSIM weighted by visible coverage on black and white backgrounds")
     parser.add_argument("--min-transparent-fraction", type=float,
                         help="Require visible content and this fraction of pixels with alpha <= 8 per image")
     args = parser.parse_args()
+    if args.local_run and (not args.preset or args.resume or args.history or args.reselect or args.export_history):
+        parser.error("Use --local-run with --preset and a new output directory, without --history")
+    if args.expected_runs is not None:
+        if args.expected_runs < 1 or args.reselect or args.export_history:
+            parser.error("--expected-runs needs a positive count for a live comparison")
+    if args.preset:
+        args.quick = True
+        if args.preset == "lossless":
+            args.lossless = True
+        else:
+            if args.lossless:
+                parser.error("Use --preset lossless for exact comparisons")
+            mae, patch_limit, contrast = (0.001, 0.01, 0.95) if args.preset == "balanced" else (0.02, 0.12, 0.80)
+            if args.max_mae is None:
+                args.max_mae = mae
+            if args.max_patch_mae is None:
+                args.max_patch_mae = patch_limit
+            if args.min_local_contrast is None:
+                args.min_local_contrast = contrast
+            if args.max_alpha_error is None:
+                args.max_alpha_error = 0
+    if args.lossless:
+        if args.reselect or args.export_history:
+            parser.error("Use --lossless during measurement. Offline operations use the recorded limits.")
+        if args.max_mae not in (None, 0) or args.max_alpha_error not in (None, 0):
+            parser.error("--lossless requires zero RGB and alpha tolerances")
+        args.max_mae = 0.0
+        args.max_alpha_error = 0
+    elif args.max_mae is None:
+        args.max_mae = 0.02
+    if args.quick:
+        if args.reselect or args.export_history:
+            parser.error("--quick is for live measurements")
+        if args.max_configs is None:
+            args.max_configs = 2
+    if args.repeats is None:
+        args.repeats = 2 if args.quick else 3
+    if args.max_configs is not None:
+        if args.max_configs < 1 or args.reselect or args.export_history:
+            parser.error("--max-configs requires a positive integer during measurement")
     if args.min_transparent_fraction is not None:
         if not 0 < args.min_transparent_fraction < 1:
             parser.error("Use min-transparent-fraction strictly between 0 and 1")
         if args.reselect or args.export_history:
             parser.error("Set --min-transparent-fraction during measurement. Offline operations use the recorded limits.")
+    if args.max_patch_mae is not None:
+        if not 0 <= args.max_patch_mae <= 1:
+            parser.error("Use max-patch-mae from 0 to 1")
+        if args.reselect or args.export_history:
+            parser.error("Set --max-patch-mae during measurement. Offline operations use the recorded limits.")
+    if args.min_local_contrast is not None:
+        if not 0 <= args.min_local_contrast <= 1:
+            parser.error("Use min-local-contrast from 0 to 1")
+        if args.reselect or args.export_history:
+            parser.error("Set --min-local-contrast during measurement. Offline operations use the recorded limits.")
     if args.min_edge_ratio is not None:
         if not 0 <= args.min_edge_ratio <= 1:
             parser.error("Use min-edge-ratio from 0 to 1")
@@ -383,8 +664,8 @@ def main():
             parser.error("Use max-alpha-error from 0 to 255")
         if args.reselect or args.export_history:
             parser.error("Set --max-alpha-error during measurement. Offline operations use the recorded limits.")
-    if args.within_percent is not None and (not args.reselect or not 0 <= args.within_percent <= 100):
-        parser.error("Use --within-percent 0 to 100 with --reselect")
+    if args.within_percent is not None and (args.export_history or not 0 <= args.within_percent <= 100):
+        parser.error("Use --within-percent 0 to 100 during measurement or with --reselect")
     if args.min_subject_ssim is not None and (args.reselect or args.export_history):
         parser.error("Set --min-subject-ssim during measurement. Offline operations use the recorded limits.")
     if args.min_ssim is not None or args.min_subject_ssim is not None:
@@ -400,19 +681,21 @@ def main():
         parser.error("Use repeats >= 1 and max-mae from 0 to 1")
     if any(n < 1 for n in args.steps) or any(t and not 256 <= t <= 4096 for t in args.tiles):
         parser.error("Use positive steps and tile sizes of 0 or 256 to 4096")
-    graph = json.loads(args.workflow.read_text(encoding="utf-8-sig"))
+    source = args.workflow.read_bytes()
+    graph = json.loads(source.decode("utf-8-sig"))
     if "nodes" in graph:
         parser.error("Export the workflow in API format")
     if args.history and (args.reselect or args.export_history):
         parser.error("--history is for live measurements")
-    if args.export_history or args.history:
-        if __package__:
-            from . import tune_history
-        else:
-            import tune_history
+    if __package__:
+        from . import tune_history
+    else:
+        import tune_history
     if args.export_history:
         previous = json.loads((args.export_history / "results.json").read_text(encoding="utf-8"))
-        if previous["plan"]["workflow_sha256"] != hashlib.sha256(args.workflow.read_bytes()).hexdigest():
+        if not previous["runs"]:
+            parser.error("Resume the interrupted baseline before exporting history")
+        if previous["plan"]["workflow_sha256"] != hashlib.sha256(source).hexdigest():
             parser.error("Use the exact API template that produced these measurements")
         path = args.export_history / "history.json"
         try:
@@ -421,9 +704,9 @@ def main():
             parser.error(str(exc))
         print(path)
         return
-    patch = find_node(graph, "FinbackAccelerator")
     fixed_guidance = ("FinbackSD15Sampler", "FinbackMossSFTSampler")
     sampler = find_node(graph, ("KSampler", "FinbackAnimaSampler", "SamplerCustom", "SamplerCustomAdvanced", *fixed_guidance))
+    patch = accelerator_node(graph, sampler)
     kind = graph[sampler]["class_type"]
     loader = None
     if args.anima_recipes:
@@ -432,8 +715,6 @@ def main():
             parser.error("Connect FinbackAnimaLoader to FinbackAccelerator for --anima-recipes")
     if args.protect and (kind != "FinbackAnimaSampler" or any(not 0 <= n <= 10 for n in args.protect)):
         parser.error("--protect requires FinbackAnimaSampler and values between 0 and 10")
-    if args.fusion and kind != "FinbackAnimaSampler":
-        parser.error("--fusion requires FinbackAnimaSampler")
     if kind not in fixed_guidance and args.guidance:
         parser.error("--guidance requires FinbackSD15Sampler or FinbackMossSFTSampler")
     if {"joint32", "mix32"}.intersection(args.guidance) and kind != "FinbackMossSFTSampler":
@@ -458,7 +739,7 @@ def main():
             if (kind != "SamplerCustomAdvanced" or config["sampler"] != [step_node, 0]
                     or config["sigmas"] != [step_node, 1]
                     or schedule_node["inputs"]["model"] != graph[config["guider"][0]]["inputs"]["model"]):
-                parser.error("Connect both FinbackCalibratedFlow outputs to SamplerCustomAdvanced and share its model with the guider")
+                parser.error("Use the same Qwen model, sampler and sigmas as in qwen-band4.api.json")
             qwen_bands = True
         elif schedule_node["class_type"] == "FinbackQwenSigmas":
             if any(not 5 <= n <= 9 for n in args.steps):
@@ -486,6 +767,17 @@ def main():
     else:
         model = config["model"]
     cache_kind = graph[model[0]]["class_type"]
+    moss_schedule = graph[step_node]["class_type"] == "FinbackMossSigmas"
+    moss = moss_schedule or (kind == "KSampler" and tune_history.moss_four_step(graph, config))
+    if args.fusion and not moss and kind != "FinbackAnimaSampler":
+        parser.error("--fusion requires FinbackAnimaSampler, FinbackMossSigmas or four-step MOSS KSampler")
+    moss_fused = moss and cache_kind == "FinbackMossFusion"
+    if moss_fused:
+        model = graph[model[0]]["inputs"]["model"]
+    can_fuse_moss = moss and model == [patch, 0] and (
+        not moss_schedule or graph[step_node]["inputs"]["model"] == model)
+    if moss and (moss_fused or args.fusion) and not can_fuse_moss:
+        parser.error("Feed FinbackMossSigmas directly from FinbackAccelerator and fuse only the sampling model")
     cache = model[0] if cache_kind in ("QwenImage21Cache", "FinbackQwenReuse") else None
     if args.kv_dtypes and cache_kind != "QwenImage21Cache":
         parser.error("--kv-dtypes requires QwenImage21Cache before the guider")
@@ -545,6 +837,8 @@ def main():
         seed_stride = max(group_sizes)
     original_tile = graph[decode]["inputs"].get("tile_size", 0)
     initial_decoder = graph[decode]["inputs"].get("mode", "native")
+    if initial_decoder == "guarded":
+        parser.error("Use native or polyphase as the reference and request --decoders guarded")
 
     def graph_for(run, compare_fusion):
         candidate = deepcopy(graph)
@@ -553,6 +847,15 @@ def main():
             candidate[loader_id]["inputs"]["recipe"] = run["anima_recipe"]
         candidate[patch]["inputs"]["mode"] = run["mode"]
         sampling = candidate[sampler]["inputs"]
+        if moss and run.get("fuse", False) != moss_fused:
+            moss_target = config["guider"][0] if kind == "SamplerCustomAdvanced" else sampler
+            inputs = candidate[moss_target]["inputs"]
+            if moss_fused:
+                inputs["model"] = [patch, 0]
+            else:
+                key = str(max((int(k) for k in candidate if k.isdecimal()), default=0) + 1)
+                candidate[key] = {"class_type": "FinbackMossFusion", "inputs": {"model": [patch, 0]}}
+                inputs["model"] = [key, 0]
         if run.get("protect") is not None:
             sampling["protect"] = run["protect"]
             if "fuse" in run and (compare_fusion or run["fuse"] != sampling.get("fuse", False)):
@@ -591,11 +894,11 @@ def main():
 
     if args.reselect:
         previous = json.loads((args.reselect / "results.json").read_text(encoding="utf-8"))
-        if previous["plan"]["workflow_sha256"] != hashlib.sha256(args.workflow.read_bytes()).hexdigest():
+        if previous["plan"]["workflow_sha256"] != hashlib.sha256(source).hexdigest():
             parser.error("Use the exact API template that produced these measurements")
         percent = 2.0 if args.within_percent is None else args.within_percent
         try:
-            fastest, winner = near_fastest(previous, percent)
+            fastest, winner = near_fastest(previous, percent, prefer=args.prefer)
         except ValueError as exc:
             parser.error(str(exc))
         path = args.reselect / "balanced.api.json"
@@ -603,6 +906,23 @@ def main():
         write_json(path, graph_for(winner, compare_fusion))
         print(f"{path}: fastest {fastest:.3f}s, within {percent:g}%",
               {k: v for k, v in winner.items() if k != "samples"})
+        return
+    folder = args.resume or args.output or args.workflow.parent / time.strftime("finback-%Y%m%d-%H%M%S")
+    # Compare two warm configurations at a hypothetical 2x speedup. Credit the
+    # baseline warmup to both options. Calibration images are not deliverables.
+    if (args.expected_runs is not None and args.preset and not args.resume and not args.local_run
+            and args.prefer == "speed" and args.within_percent is None
+            and args.max_vram_mib is None and args.min_free_ram_mib is None
+            and args.min_transparent_fraction is None and not args.reference_mode
+            and args.expected_runs <= 3 * args.repeats + 1):
+        folder.mkdir()
+        (folder / "fallback.api.json").write_bytes(source)
+        (folder / "selected.api.json").write_bytes(source)
+        write_json(folder / "decision.json", dict(
+            decision="keep_input", measured=False, preset=args.preset, expected_runs=args.expected_runs,
+            assumed_speedup=2, repeats=args.repeats, break_even_runs=3 * args.repeats + 1,
+            workflow_sha256=hashlib.sha256(source).hexdigest()))
+        print(f"{folder}: kept input without measurement. Even 2x speed is projected to give no net saving.")
         return
     server = Comfy(args.port)
     queue = json.loads(server.read("/queue"))
@@ -625,12 +945,51 @@ def main():
     stats = json.loads(server.read("/system_stats"))
     device = [dict(name=d["name"], type=d["type"], total=d["vram_total"]) for d in stats["devices"]]
     nvidia = device and device[0]["type"] == "cuda" and "NVIDIA" in device[0]["name"].upper()
-    read_vram = memory_reader(args.gpu) if nvidia else None
+    read_vram, server.read_mj = gpu_readers(args.gpu) if nvidia else (None, None)
+    started = time.monotonic()
+    start_mj = server.read_mj() if server.read_mj else None
+    if args.prefer == "energy" and server.read_mj is None:
+        parser.error("Energy selection requires a local NVIDIA GPU with an NVML energy counter and pynvml")
     if (args.max_vram_mib is not None or args.prefer == "memory") and read_vram is None:
         parser.error("VRAM selection requires a local NVIDIA server, pynvml and a valid GPU index")
     if (args.min_free_ram_mib is not None or args.prefer == "ram") and server.read_ram is None:
         parser.error("System RAM selection requires psutil on the ComfyUI host")
     schedule = "FinbackQwenSigmas" if qwen_bands else graph[step_node]["class_type"]
+    quick_decoder = initial_decoder
+    quick_fuse = moss_fused
+    quick_reuse = None
+    if args.quick and nvidia and latent["inputs"].get("batch_size") == 1:
+        # Try a same-schedule combination before spending the budget on single-axis changes.
+        if can_fuse_moss and initial_steps == 4:
+            quick_fuse = True
+            if not moss_fused:
+                args.fusion = True
+        default_speed = args.prefer == "speed" and not any((
+            args.modes, args.reference_mode, args.steps, args.tiles, args.decoders, args.fusion
+        ))
+        if ((args.prefer == "energy" or default_speed) and not args.reuse and not args.kv_dtypes
+                and kind == "SamplerCustomAdvanced" and cache_kind == "QwenImage21Cache"
+                and schedule == "FinbackQwenSigmas" and initial_steps == 7 and not schedule_node["inputs"].get("edit")
+                and model == [patch, 0] and graph[patch]["inputs"]["mode"] == "native"
+                and graph[cache]["inputs"]["dtype"] == "default"
+                and graph[config["guider"][0]]["class_type"] == "BasicGuider"
+                and graph[config["sampler"][0]]["inputs"].get("sampler_name") == "euler"
+                and latent["class_type"] == "EmptyLatentImage"
+                and (latent["inputs"].get("width"), latent["inputs"].get("height")) == (1024, 1024)):
+            quick_reuse = "cpu_fused"
+            args.reuse = [quick_reuse]
+        if (initial_decoder == "native" and args.max_mae > 0
+                and not original_tile and not any(args.tiles)):
+            size = (latent["inputs"].get("width"), latent["inputs"].get("height"))
+            if (moss and (moss_schedule or "polyphase" in args.decoders)
+                    and initial_steps == 4 and size == (1024, 1024)
+                    and (not args.decoders or "polyphase" in args.decoders)):
+                quick_decoder = "polyphase"
+            elif (kind == "FinbackAnimaSampler" and args.prefer == "memory"
+                    and (not args.decoders or "fused" in args.decoders)):
+                quick_decoder = "fused"
+            if not args.decoders and quick_decoder != initial_decoder:
+                args.decoders = [quick_decoder]
     if args.decoders or graph[decode]["class_type"] == "FinbackH3SpatialDecode":
         requested_decoders = {initial_decoder, *args.decoders}
         if latent["class_type"] == "EmptyMiniMaxH3LatentAV":
@@ -641,12 +1000,15 @@ def main():
                 parser.error("H3 video supports --decoders native balanced fast")
             if requested_decoders - {"native"} and (not device or device[0]["type"] != "cuda"):
                 parser.error("H3 spatial decoding needs a CUDA device")
-        elif schedule in ("FinbackMossSigmas", "FinbackMossSFTSampler"):
-            if requested_decoders - {"native", "polyphase"}:
-                parser.error("MOSS supports --decoders native polyphase")
+        elif moss or schedule == "FinbackMossSFTSampler":
+            if requested_decoders - {"native", "polyphase", "guarded"}:
+                parser.error("MOSS supports --decoders native polyphase guarded")
+            if "guarded" in requested_decoders and (
+                    not moss or initial_steps != 4 or any(n != 4 for n in args.steps) or args.max_mae == 0):
+                parser.error("Guarded decoding requires four-step MOSS distillation and a positive MAE allowance")
             shape = tuple(latent["inputs"].get(key) for key in ("width", "height", "batch_size"))
-            if "polyphase" in requested_decoders and (shape != (1024, 1024, 1) or original_tile or any(args.tiles) or not nvidia):
-                parser.error("MOSS polyphase requires a single 1024 square image on NVIDIA CUDA with whole-image decoding")
+            if requested_decoders - {"native"} and (shape != (1024, 1024, 1) or original_tile or any(args.tiles) or not nvidia):
+                parser.error("MOSS polyphase and guarded require a single 1024 square image on NVIDIA CUDA with whole-image decoding")
         elif schedule not in ("FinbackAnimaSampler", "FinbackQwenSigmas"):
             parser.error("--decoders requires an Anima, MOSS, Qwen or H3 video template")
         elif requested_decoders - {"native", "spatial", "fused", "polyphase"}:
@@ -669,7 +1031,7 @@ def main():
         parser.error("Use H3 block reuse with four Euler steps and BasicGuider")
     if requested - set(allowed):
         parser.error(f"Available modes: {allowed}")
-    initial_fuse = config.get("fuse", False)
+    initial_fuse = moss_fused if moss else config.get("fuse", False)
     if args.protect and "auto" not in requested and not (initial_fuse or args.fusion):
         parser.error("--protect requires auto attention or Anima fusion")
     initial_guide = config["mode"] if kind in fixed_guidance else None
@@ -696,12 +1058,14 @@ def main():
     guards = dict.fromkeys([initial_protect, *args.protect])
     decoders = dict.fromkeys([initial_decoder, *args.decoders])
     fusions = [initial_fuse, not initial_fuse] if args.fusion else [initial_fuse]
-    plan = dict(workflow_sha256=hashlib.sha256(args.workflow.read_bytes()).hexdigest(),
+    plan = dict(workflow_sha256=hashlib.sha256(source).hexdigest(),
                 hardware=machine(args.gpu), profile=args.profile, comfy=stats["system"].get("comfyui_version"),
                 devices=device, torch=stats["system"].get("pytorch_version"), os=stats["system"].get("os"),
                 repeats=args.repeats, gpu=args.gpu, max_mae=args.max_mae, max_vram_mib=args.max_vram_mib)
     if args.prefer != "speed":
         plan["prefer"] = args.prefer
+    if args.within_percent is not None:
+        plan["within_percent"] = args.within_percent
     if args.min_free_ram_mib is not None:
         plan["min_free_ram_mib"] = args.min_free_ram_mib
     if args.reference_mode:
@@ -712,22 +1076,58 @@ def main():
         plan["max_alpha_error"] = args.max_alpha_error
     if args.min_edge_ratio is not None:
         plan["min_edge_ratio"] = args.min_edge_ratio
+    if args.min_local_contrast is not None:
+        plan["min_local_contrast"] = args.min_local_contrast
+    if args.max_patch_mae is not None:
+        plan["max_patch_mae"] = args.max_patch_mae
     if args.min_subject_ssim is not None:
         plan["min_subject_ssim"] = args.min_subject_ssim
     if args.min_transparent_fraction is not None:
         plan["min_transparent_fraction"] = args.min_transparent_fraction
     if args.group_sizes:
         plan["burst_images"] = seed_stride
-    folder = args.resume or args.output or args.workflow.parent / time.strftime("finback-%Y%m%d-%H%M%S")
     result_path = folder / "results.json"
-    report = {"plan": plan, "runs": []}
+    report = {"plan": plan, "runs": [], "plugin_sha256": plugin_digest()}
     axes = (recipes, modes, schedules, tiles, guides, caches, guards, decoders, fusions, group_sizes)
+    if args.local_run:
+        try:
+            local = json.loads((args.local_run / "results.json").read_bytes())
+            if local["plan"] != plan or local.get("plugin_sha256") != report["plugin_sha256"]:
+                parser.error("Local workflow, system, plugin or limits changed. Omit --local-run to measure again.")
+            winner = local["best"]
+            measured = next(r for r in local["runs"] if {k:v for k,v in r.items() if k != "samples"} == winner)
+            options = tune_history.features(measured)
+            if not meets_limits(measured, plan) or not tune_history.parts_for(options, axes, initial_sigma):
+                parser.error("Previous selection falls outside the current search or limits")
+            options = {key: value for key, value in options.items() if key in measured}
+            candidate = graph_for(options, args.fusion)
+        except (ValueError, OSError, TypeError, KeyError, StopIteration, IndexError):
+            parser.error("Use a completed local preset run with a measured selection")
+        folder.mkdir()
+        (folder / "fallback.api.json").write_bytes(source)
+        write_json(folder / "selected.api.json", candidate)
+        write_json(folder / "decision.json", dict(
+            decision="reuse_local", measured=False, preset=args.preset,
+            workflow_sha256=plan["workflow_sha256"], plugin_sha256=report["plugin_sha256"],
+            previous_median_s=winner["median_s"], options=options))
+        print(f"{folder}: reused a matching local measurement. No new images submitted.")
+        return
+    priority = None
+    if args.quick and (quick_reuse or quick_decoder != initial_decoder or quick_fuse != moss_fused):
+        quick_cache = (None, quick_reuse) if quick_reuse else initial_cache
+        priority = (initial_recipe, initial_mode, schedules[0], original_tile, initial_guide,
+                    quick_cache, initial_protect, quick_decoder, initial_fuse or quick_fuse, group_sizes[0])
     try:
-        combinations = tune_history.ordered(args.history, graph, plan, axes) if args.history else itertools.product(*axes)
+        if args.history or priority:
+            combinations = tune_history.ordered(args.history or (), graph, plan, axes, priority=priority)
+        else:
+            combinations = itertools.product(*axes)
     except (ValueError, TypeError, KeyError, IndexError, OSError) as exc:
         parser.error(f"Invalid tuning history: {exc}")
     references = []
     def score(result):
+        if args.prefer == "energy":
+            return result["median_gpu_j"], result["median_s"]
         if args.prefer == "memory":
             return result["peak_mib"], result["median_s"]
         if args.prefer == "ram":
@@ -737,19 +1137,46 @@ def main():
     best = None
     completed = set()
     if args.resume:
+        digest = report["plugin_sha256"]
         report = json.loads(result_path.read_text(encoding="utf-8"))
+        if report.get("plugin_sha256") != digest:
+            report.pop("plugin_sha256", None)
         if report["plan"] != plan:
             parser.error("Use the original workflow, system, repeat count and quality/memory limits to resume")
-        references = [server.frames(row) for row in report["runs"][0]["samples"]]
+        if report["runs"]:
+            references = [keep_reference(row, server.frames(row)) for row in report["runs"][0]["samples"]]
+        previous = list(report["runs"])
+        if args.max_configs is not None:
+            # A persistent backend failure must not consume every small resume budget.
+            previous.extend(report.get("failures", []))
         completed = {(run.get("anima_recipe", initial_recipe), run["mode"], run["steps"] or 0, run["tile"], run.get("guidance", initial_guide),
                       (run.get("kv_dtype"), run.get("reuse")), run.get("protect", initial_protect), run.get("decoder", "native"),
                       run.get("fuse", False), run.get("last_sigma", initial_sigma), run.get("group_size"),
                       run.get("trajectory", initial_trajectory))
-                     for run in report["runs"]}
+                     for run in previous}
         if "best" in report:
             best = score(report["best"])
     else:
         folder.mkdir()
+        (folder / "fallback.api.json").write_bytes(source)
+    prior_cost = report.get("calibration")
+
+    def checkpoint():
+        # A legacy session has no complete cost history. Avoid projecting a partial bill.
+        if not args.resume or prior_cost is not None:
+            end_mj = server.read_mj() if server.read_mj else None
+            joules = None
+            if start_mj is not None and end_mj is not None and end_mj > start_mj:
+                joules = (end_mj - start_mj) / 1000
+            report["calibration"] = calibration_cost(report, time.monotonic() - started, joules, prior_cost)
+            cost = report["calibration"]
+            if args.expected_runs is not None and "time_break_even_runs" in cost:
+                saving = report["runs"][0]["median_s"] - report["best"]["median_s"]
+                cost["expected_runs"] = args.expected_runs
+                cost["projected_net_seconds_saved"] = saving * args.expected_runs - cost["seconds"]
+        write_json(result_path, report)
+
+    attempted = 0
     for parts in combinations:
         recipe, mode, (count, sigma, trajectory), tile, guide, (kv, reuse), protect, decoder, fuse, group_size = parts
         selection = (recipe, mode, count, tile, guide, (kv, reuse), protect, decoder, fuse, sigma, group_size, trajectory)
@@ -759,11 +1186,15 @@ def main():
             continue
         if recipe == "source" and fuse and fuse != initial_fuse:
             continue
-        if fuse != initial_fuse and protect >= count:
+        if fuse != initial_fuse and protect is not None and protect >= count:
             continue
         if protect != initial_protect:
             if (mode != "auto" and not fuse) or protect > count or protect == min(initial_protect, count):
                 continue
+        if args.max_configs is not None and attempted >= args.max_configs:
+            print(f"Stopped at {attempted} new configurations. Use --resume to measure more.")
+            break
+        attempted += 1
         settings = {}
         if kind == "FinbackAnimaSampler" and ("trajectory" in config or trajectory != "original"):
             settings["trajectory"] = trajectory
@@ -792,10 +1223,15 @@ def main():
         if protect is not None and (mode == "auto" or fuse):
             save["filename_prefix"] += f"-p{protect}"
         if fuse:
-            save["filename_prefix"] += "-adaln"
+            save["filename_prefix"] += "-moss-fused" if moss else "-adaln"
         if decoder != "native":
             save["filename_prefix"] += "-" + decoder
         rows = []
+        if report.get("calibration"):
+            # A hard stop during the next trial leaves a usable selection but a partial bill.
+            recorded = report["calibration"]
+            partial = dict(seconds=recorded["seconds"], gpu_j=recorded.get("gpu_j"), incomplete=True)
+            write_json(result_path, dict(report, calibration=partial))
         for i in range(-1, args.repeats):
             params[seed_name] = (seed + i * seed_stride) % (1 << 64)
             try:
@@ -803,25 +1239,38 @@ def main():
                     row, frames = server.burst(candidate, seed_node, seed_stride, sampler, decode, output, read_vram)
                 else:
                     row, frames = server.submit(candidate, sampler, decode, output, read_vram, frame_count)
+            except InterruptedError as exc:
+                # A cancelled measurement says nothing about backend compatibility.
+                checkpoint()
+                raise SystemExit(f"Calibration interrupted. Retry with --resume {folder}") from exc
             except RuntimeError as exc:
                 if selection == baseline:
                     raise
                 failure = dict(mode=mode, anima_recipe=recipe, steps=count, tile=tile, guidance=guide, kv_dtype=kv, reuse=reuse,
                                protect=protect, decoder=decoder, fuse=fuse, seed=params[seed_name], error=str(exc)[:800], **settings)
                 report.setdefault("failures", []).append(failure)
-                write_json(result_path, report)
+                checkpoint()
                 print("Skipped", failure, flush=True)
                 break
             if i < 0:
                 warmup = row
+                del frames
                 continue
             if selection == baseline:
-                references.append(frames)
+                references.append(keep_reference(row, frames))
+                reference = frames
+            else:
+                reference = references[i]
+                if isinstance(reference, VideoReference):
+                    reference = reference.compare(server, frames)
             row["seed"] = params[seed_name]
-            row.update(frame_metrics(frames, references[i], structural_similarity,
+            row.update(frame_metrics(frames, reference, structural_similarity,
                                      measure_edges=args.min_edge_ratio is not None,
+                                     measure_local=args.min_local_contrast is not None,
+                                     measure_patch=args.max_patch_mae is not None,
                                      measure_subject=args.min_subject_ssim is not None,
                                      measure_transparency=args.min_transparent_fraction is not None))
+            del frames, reference
             rows.append(row)
         if len(rows) != args.repeats:
             continue
@@ -835,6 +1284,12 @@ def main():
                        max_mae=worst, peak_mib=peak, free_ram_mib=remaining, samples=rows, **settings)
         if group_size is not None:
             summary["seconds_per_image"] = median / seed_stride
+        if all("gpu_j" in row for row in rows):
+            summary["median_gpu_j"] = statistics.median(row["gpu_j"] for row in rows)
+            if group_size is not None:
+                summary["gpu_j_per_image"] = summary["median_gpu_j"] / seed_stride
+        elif args.prefer == "energy":
+            raise RuntimeError("Incomplete GPU energy samples. Check the NVML counter and resume.")
         if guide:
             summary["guidance"] = guide
         if recipe:
@@ -845,11 +1300,16 @@ def main():
             summary["reuse"] = reuse
         if protect is not None:
             summary["protect"] = protect
+        if protect is not None or moss:
             summary["fuse"] = fuse
         if args.min_ssim is not None:
             summary["min_ssim"] = min(row["ssim"] for row in rows)
         if args.min_edge_ratio is not None:
             summary["min_edge_ratio"] = min(row["edge_retention"] for row in rows)
+        if args.min_local_contrast is not None:
+            summary["min_local_contrast"] = min(row["local_contrast"] for row in rows)
+        if args.max_patch_mae is not None:
+            summary["max_patch_mae"] = max(row["patch_mae"] for row in rows)
         if args.min_subject_ssim is not None:
             summary["min_subject_ssim"] = min(row["subject_ssim"] for row in rows)
             summary["min_alpha_iou"] = min(row["alpha_iou"] for row in rows)
@@ -859,6 +1319,8 @@ def main():
         summary["max_alpha_mae"] = max(row["alpha_mae"] for row in rows)
         report["runs"].append(summary)
         extra = f"protect={protect} fuse={fuse}" if protect is not None else guide or kv or reuse or ""
+        if moss:
+            extra = f"fuse={fuse}"
         if recipe:
             extra = recipe + " " + extra
         if settings:
@@ -868,14 +1330,33 @@ def main():
             raise RuntimeError("Missing system RAM samples")
         if args.prefer == "memory" and peak is None:
             raise RuntimeError("Missing VRAM samples")
-        if meets_limits(summary, plan) and (best is None or score(summary) < best):
-            best = score(summary)
-            report["best"] = {key: val for key, val in summary.items() if key != "samples"}
-            params[seed_name] = seed
-            save["filename_prefix"] = graph[output]["inputs"]["filename_prefix"]
-            write_json(folder / "selected.api.json", candidate)
-        write_json(result_path, report)
+        if meets_limits(summary, plan):
+            winner = None
+            if args.within_percent is not None:
+                # A newly faster result can exclude the incumbent and promote an older run.
+                _, winner = near_fastest(report, args.within_percent, prefer=args.prefer)
+            elif best is None or score(summary) < best:
+                winner = summary
+            if winner is not None:
+                best = score(winner)
+                report["best"] = {key: val for key, val in winner.items() if key != "samples"}
+                write_json(folder / "selected.api.json", graph_for(winner, args.fusion))
+        checkpoint()
     print(folder, report.get("best", "No candidate met all limits"))
+    if "calibration" in report:
+        cost = report["calibration"]
+        print(f"Calibration: {cost['seconds']:.2f}s", end="")
+        if cost["gpu_j"] is not None:
+            print(f", {cost['gpu_j']:.1f} GPU J", end="")
+        print()
+        if cost.get("incomplete"):
+            print("Partial calibration cost after interruption. Break-even estimate unavailable.")
+        for metric in ("time", "energy"):
+            key = metric + "_break_even_runs"
+            if key in cost:
+                runs = cost[key]
+                estimate = f"{runs} equivalent runs" if runs else "no measured saving"
+                print(f"Estimated {metric} break-even at calibration medians: {estimate}")
 
 
 if __name__ == "__main__":

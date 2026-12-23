@@ -115,6 +115,26 @@ def prepare(vae, latent, mode, *, tile_size=0):
     return scoped
 
 
+def guarded_preview(latent, device):
+    """MOSS 1024: try one tiny decode, retaining the sampler output for recovery."""
+    from comfy import model_management as mm
+    from .proof import load_proof
+
+    decoder = load_proof("moss")
+    mm.free_memory(570 * 2**20, device)
+    decoder.to(device=device, dtype=torch.float16, memory_format=torch.channels_last)
+    rgb = decoder(latent.to(device=device, dtype=torch.float16))[:, :3].clamp_(0, 1)
+    # Fit on five MOSS scenes. The largest leave-one-scene-out residual is a
+    # safety margin on average RGB error, not a bound on local detail loss.
+    pixels = rgb.float()
+    mean = F.avg_pool2d(pixels, 2).repeat_interleave(2, 2).repeat_interleave(2, 3)
+    edge = (pixels - mean).abs().mean().item()
+    estimate = 0.004203957824189711 + 0.7602767040740199 * edge
+    if estimate + 0.007054690510304044 <= 0.020:
+        return rgb.movedim(1, -1).contiguous().to(device="cpu", dtype=torch.float32)
+    return None
+
+
 class FinbackDecode(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -122,8 +142,8 @@ class FinbackDecode(io.ComfyNode):
             node_id="FinbackDecode", display_name="Finback · 单帧 VAE 解码", category="Finback",
             description="支持 Anima、Qwen Image 2.1 单张 BF16 以及 MOSS 的 Flux2 FP16 单张 1024 方图。其他布局沿用原解码器。",
             inputs=[io.Latent.Input("samples"), io.Vae.Input("vae"),
-                    io.Combo.Input("mode", options=["fused", "spatial", "native", "polyphase"], default="fused",
-                                   tooltip="polyphase 在低分辨率计算上采样卷积，需要 Triton。MOSS 使用分条重排，需设 tile_size 为 0。半精度舍入会有细微变化。"),
+                    io.Combo.Input("mode", options=["fused", "spatial", "native", "polyphase", "guarded"], default="fused",
+                                   tooltip="polyphase 需要 Triton。guarded 为 MOSS 四步单张 1024 有损实验选项，需 TAEF2。按全图纹理回退，文字和细线仍可能改变。两者在 MOSS 上需将 tile_size 设为 0。"),
                     io.Int.Input("tile_size", default=0, min=0, max=4096, step=32,
                                  tooltip="0 表示整张解码，显存紧张时可试 512 分块。")],
             outputs=[io.Image.Output()],
@@ -138,12 +158,26 @@ class FinbackDecode(io.ComfyNode):
                 return VAEDecodeTiled().decode(current, samples, max(tile_size, 64))[0]
             return VAEDecode().decode(current, samples)[0]
 
+        guarded = mode == "guarded"
+        if guarded:
+            latent = samples["samples"]
+            mode = "polyphase" if not latent.is_nested and latent.shape == (1, 128, 64, 64) else "native"
         if mode != "native":
             try:
                 adapted = prepare(vae, samples["samples"], mode, tile_size=tile_size)
                 if adapted is not vae:
+                    if guarded:
+                        from safetensors import SafetensorError
+                        try:
+                            preview = guarded_preview(samples["samples"], vae.device)
+                            if preview is not None:
+                                return io.NodeOutput(preview, ui={"finback_decode": ["tiny"]})
+                        except (RuntimeError, ValueError, ImportError, OSError, AttributeError,
+                                TypeError, AssertionError, IndexError, KeyError, SafetensorError) as exc:
+                            logging.warning("[Finback] Tiny decoder unavailable, retrying polyphase: %s", exc)
+                        return io.NodeOutput(decode(adapted), ui={"finback_decode": ["polyphase"]})
                     return io.NodeOutput(decode(adapted))
             except (RuntimeError, ValueError, ImportError, OSError, AttributeError, TypeError,
                     AssertionError, IndexError) as exc:
                 logging.warning("[Finback] Single-frame decode failed, retrying native: %s", exc)
-        return io.NodeOutput(decode(vae))
+        return io.NodeOutput(decode(vae), ui={"finback_decode": ["native"]} if guarded else None)

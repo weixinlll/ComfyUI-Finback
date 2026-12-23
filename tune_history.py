@@ -8,7 +8,7 @@ FORMAT = "finback-tuning-v1"
 MODES = {"quality","auto","native","pytorch","flash","comfy_kitchen_int8","sage","xformers",
          "sub_quad","split","zimage_late","h3_sol","h3_reuse24","h3_reuse","h3_fused","h3_fused_split","h3_fused_reuse"}
 OPTIONS = {
-    "mode": MODES, "decoder": {"native","spatial","fused","polyphase","balanced","fast"}, "trajectory": {"original","refined"},
+    "mode": MODES, "decoder": {"native","spatial","fused","polyphase","guarded","balanced","fast"}, "trajectory": {"original","refined"},
     "anima_recipe": {"source","rot8","keepkv","middle","mlp"},
     "kv_dtype": {"default","int8","int4"}, "reuse": {"auto","cpu","cpu_fused","cpu_int8","gpu_int4","gpu"},
     "guidance": {"full","quality","fast","joint32","mix32"},
@@ -24,18 +24,37 @@ def number(value, limit=65536):
     return value
 
 
+def moss_four_step(graph, sampling):
+    """Identify a plain MOSS workflow by its connected conditioning and latent nodes."""
+    if (sampling.get("steps") != 4 or sampling.get("cfg") != 1
+            or sampling.get("sampler_name") != "euler" or sampling.get("scheduler") != "simple"):
+        return False
+    latent = graph[sampling["latent_image"][0]]
+    positive = graph[sampling["positive"][0]]
+    if latent["class_type"] != "EmptyFlux2LatentImage" or positive["class_type"] != "CLIPTextEncode":
+        return False
+    clip = graph[positive["inputs"]["clip"][0]]
+    return clip["class_type"] == "CLIPLoader" and clip["inputs"].get("type") == "moss_image"
+
+
 def context(graph, plan):
     nodes = {n["class_type"]: n["inputs"] for n in graph.values()}
     family = next((family for node,family in SCHEDULES.items() if node in nodes), None)
     band = nodes.get("FinbackCalibratedFlow", {}).get("mode")
     if not family and band in ("band4", "band5"):
         family = "qwen21-" + band
+    sampler = nodes.get("KSampler", {})
+    plain = not family and moss_four_step(graph, sampler)
+    if plain:
+        family = "moss-simple-4"
     if not family:
         raise ValueError("Tuning history supports Anima, MOSS, Qwen Image 2.1 and MiniMax H3")
     if family == "qwen21" and nodes["FinbackQwenSigmas"].get("edit"):
         family = "qwen21-edit"
     size = next((nodes[key] for key in ("EmptyLatentImage","EmptyFlux2LatentImage",
                 "EmptyMiniMaxH3LatentAV","MiniMaxH3ImageConditioning") if key in nodes), {})
+    if plain:
+        size = graph[sampler["latent_image"][0]]["inputs"]
     shape = [number(size.get(key, default)) for key,default in (("width",0),("height",0),("length",1))]
     if not all(shape):
         raise ValueError("Tuning history requires a fixed output size")
@@ -74,9 +93,12 @@ def features(run):
 def export(path, graph, report):
     runs = report["runs"]
     base = number(runs[0]["median_s"])
+    base_energy = runs[0].get("median_gpu_j")
     moss = next((n["inputs"] for n in graph.values() if n["class_type"] == "FinbackMossSigmas"), None)
     rows = []
     for run in runs:
+        if run.get("decoder") == "guarded" and not any(s.get("decode_path") == "tiny" for s in run["samples"]):
+            continue
         row = dict(options=features(run), speedup=round(base / number(run["median_s"]),4),
                    max_mae=round(number(run["max_mae"],1),6))
         if moss and run["steps"] == 3 and "last_sigma" not in row["options"]:
@@ -87,12 +109,18 @@ def export(path, graph, report):
             row["max_alpha_error"] = number(run["max_alpha_error"],255)
         if "min_edge_ratio" in run:
             row["min_edge_ratio"] = number(run["min_edge_ratio"],1)
+        if "min_local_contrast" in run:
+            row["min_local_contrast"] = number(run["min_local_contrast"],1)
+        if "max_patch_mae" in run:
+            row["max_patch_mae"] = number(run["max_patch_mae"],1)
         if "min_subject_ssim" in run:
             row["min_subject_ssim"] = number(run["min_subject_ssim"]+1,2)-1
         if "min_transparent_fraction" in run:
             row["min_transparent_fraction"] = number(run["min_transparent_fraction"],1)
         if run.get("peak_mib") is not None:
             row["peak_mib"] = 128 * math.ceil(number(run["peak_mib"],2**20) / 128)
+        if base_energy and run.get("median_gpu_j"):
+            row["energy_ratio"] = round(number(run["median_gpu_j"] / base_energy), 6)
         rows.append(row)
     document = dict(format=FORMAT, workload=context(graph,report["plan"]), rows=rows)
     with path.open("x",encoding="utf8") as stream:
@@ -119,10 +147,10 @@ def parts_for(options, axes, moss_sigma=None):
         return parts
 
 
-def ordered(paths, graph, plan, axes):
+def ordered(paths, graph, plan, axes, *, priority=None):
     # Only prioritize combinations in the user-requested product. The first run is the reference.
     first = tuple(next(iter(axis)) for axis in axes)
-    current = context(graph,plan)
+    current = context(graph,plan) if paths else None
     moss_sigma = next((n["inputs"]["last_sigma"] for n in graph.values()
                        if n["class_type"] == "FinbackMossSigmas"), None)
     times = {}
@@ -142,6 +170,10 @@ def ordered(paths, graph, plan, axes):
                 continue
             if "min_edge_ratio" in plan and row.get("min_edge_ratio",-1) < plan["min_edge_ratio"]:
                 continue
+            if "min_local_contrast" in plan and row.get("min_local_contrast",-1) < plan["min_local_contrast"]:
+                continue
+            if "max_patch_mae" in plan and row.get("max_patch_mae",2) > plan["max_patch_mae"]:
+                continue
             if "min_subject_ssim" in plan and row.get("min_subject_ssim",-2) < plan["min_subject_ssim"]:
                 continue
             if "min_transparent_fraction" in plan and row.get("min_transparent_fraction",-1) < plan["min_transparent_fraction"]:
@@ -151,8 +183,15 @@ def ordered(paths, graph, plan, axes):
             cost = number(row["speedup"])
             if plan.get("prefer") == "memory":
                 cost = -number(row.get("peak_mib",2**20),2**20)
+            elif plan.get("prefer") == "energy":
+                if "energy_ratio" not in row:
+                    continue
+                cost = -number(row["energy_ratio"])
             times.setdefault(parts,[]).append(cost)
     preferred = sorted(times, key=lambda parts: median(times[parts]), reverse=True)
-    print(f"History prioritized {len(preferred)} requested combinations after the baseline")
+    if paths:
+        print(f"History prioritized {len(preferred)} requested combinations after the baseline")
+    if priority and priority not in times and priority != first:
+        preferred.append(priority)
     return itertools.chain([first], preferred,
-                           (p for p in itertools.product(*axes) if p != first and p not in times))
+                           (p for p in itertools.product(*axes) if p != first and p not in times and p != priority))
