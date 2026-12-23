@@ -15,7 +15,7 @@ from .h3_stream import FinbackH3Stream
 from .live import FinbackAnimaLoader
 from .moss import FinbackMossFusion, FinbackMossSigmas
 from .moss_guidance import FinbackMossSFTSampler
-from .prompt import FinbackPromptCache
+from .prompt import FinbackCachedPair, FinbackPromptCache, FinbackPromptPair
 from .proof import FinbackProofs, FinbackShortlist, WEIGHTS, proof_path
 from .qwen import FinbackQwenReuse, FinbackQwenSigmas
 from .sd import FinbackSD15Sampler
@@ -104,7 +104,8 @@ class FinbackFreshLatent(io.ComfyNode):
 class FinbackExtension(ComfyExtension):
     async def get_node_list(self):
         nodes = [FinbackAccelerator, FinbackAnimaSampler, FinbackQwenSigmas, FinbackQwenReuse, FinbackZImageSigmas,
-                FinbackSD15Sampler, FinbackDecode, FinbackAnimaLoader, FinbackPromptCache, FinbackH3ImageBatch,
+                FinbackSD15Sampler, FinbackDecode, FinbackAnimaLoader, FinbackPromptCache, FinbackPromptPair,
+                FinbackCachedPair, FinbackH3ImageBatch,
                 FinbackH3VideoPair, FinbackH3SpatialDecode, FinbackH3Stream, FinbackMossSigmas, FinbackMossFusion,
                 FinbackMossSFTSampler, FinbackFreshLatent, FinbackSilentVideo,
                 FinbackEulerPreview, FinbackEulerFinish, FinbackQwenBandPreview, FinbackCalibratedFlow, FinbackSavePNG]

@@ -31,10 +31,54 @@ def moss_four_step(graph, sampling):
         return False
     latent = graph[sampling["latent_image"][0]]
     positive = graph[sampling["positive"][0]]
+    if positive["class_type"] == "FinbackPromptCache":
+        source, slot = positive["inputs"]["conditioning"]
+        if sampling["positive"][1] != 0 or slot != 0:
+            return False
+        positive = graph[source]
     if latent["class_type"] != "EmptyFlux2LatentImage" or positive["class_type"] != "CLIPTextEncode":
         return False
     clip = graph[positive["inputs"]["clip"][0]]
     return clip["class_type"] == "CLIPLoader" and clip["inputs"].get("type") == "moss_image"
+
+
+def moss_sft_25(graph, sampling):
+    """Match the fixed mix32 schedule and a plain, unmodified SFT model path."""
+    fixed = {"steps": 25, "cfg": 2.5, "sampler_name": "er_sde", "scheduler": "simple"}
+    if any(sampling.get(k) != v for k, v in fixed.items()) or sampling.get("denoise", 1) != 1:
+        return False
+    links = {"model", "positive", "negative", "latent_image"}
+    if sampling.keys() - links - fixed.keys() - {"seed", "denoise"}:
+        return False
+
+    def source(link):
+        if isinstance(link, list) and len(link) == 2 and link[1] == 0:
+            return graph.get(link[0], {})
+        return {}
+
+    model = source(sampling.get("model"))
+    if model.get("class_type") == "FinbackAccelerator":
+        if model["inputs"].get("mode") != "native":
+            return False
+        model = source(model["inputs"].get("model"))
+    if model.get("class_type") != "UNETLoader":
+        return False
+    weights = model["inputs"]
+    if (weights.get("unet_name") != "moss_image_sft_int8_convrot.safetensors"
+            or weights.get("weight_dtype", "default") != "default"):
+        return False
+    latent = source(sampling.get("latent_image"))
+    if (latent.get("class_type") != "EmptyFlux2LatentImage"
+            or latent["inputs"] != {"width": 1024, "height": 1024, "batch_size": 1}):
+        return False
+    pos, neg = (source(sampling.get(key)) for key in ("positive", "negative"))
+    if any(n.get("class_type") != "CLIPTextEncode" for n in (pos, neg)):
+        return False
+    positive, negative = pos["inputs"], neg["inputs"]
+    clip = source(positive.get("clip"))
+    return (isinstance(positive.get("text"), str) and negative.get("text") == ""
+            and positive.get("clip") == negative.get("clip")
+            and clip.get("class_type") == "CLIPLoader" and clip["inputs"].get("type") == "moss_image")
 
 
 def context(graph, plan):
@@ -47,6 +91,9 @@ def context(graph, plan):
     plain = not family and moss_four_step(graph, sampler)
     if plain:
         family = "moss-simple-4"
+    if not family and moss_sft_25(graph, sampler):
+        family = "moss-sft-25"
+        plain = True
     if not family:
         raise ValueError("Tuning history supports Anima, MOSS, Qwen Image 2.1 and MiniMax H3")
     if family == "qwen21" and nodes["FinbackQwenSigmas"].get("edit"):
@@ -55,6 +102,18 @@ def context(graph, plan):
                 "EmptyMiniMaxH3LatentAV","MiniMaxH3ImageConditioning") if key in nodes), {})
     if plain:
         size = graph[sampler["latent_image"][0]]["inputs"]
+    if family == "qwen21" and "SamplerCustomAdvanced" in nodes:
+        source, slot = nodes["SamplerCustomAdvanced"]["latent_image"]
+        latent = graph[source]
+        if latent["class_type"] == "FinbackPromptCache" and slot == 1:
+            source, slot = latent["inputs"]["latent"]
+            latent = graph[source]
+        if latent["class_type"] == "TextEncodeQwenImage21" and slot == 2:
+            fields = latent["inputs"]
+            if fields.keys() - {"clip", "prompt", "negative_prompt", "resolution"}:
+                raise ValueError("Qwen reference images can change the output size")
+            side = number(fields.get("resolution", 1024)) or 1024
+            size = {"width": side, "height": side}
     shape = [number(size.get(key, default)) for key,default in (("width",0),("height",0),("length",1))]
     if not all(shape):
         raise ValueError("Tuning history requires a fixed output size")

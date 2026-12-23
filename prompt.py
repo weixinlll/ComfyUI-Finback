@@ -18,6 +18,33 @@ import folder_paths
 
 
 LIMIT = 64 * 1024**2
+
+
+class FinbackPromptPair(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="FinbackPromptPair",
+            display_name="Finback · 双提示串行出图",
+            category="Finback",
+            description="将两个提示词依次编码，再按列表逐张采样。文本接正向编码器，种子接采样器。第二张种子加一。空潜空间批量设为 1。",
+            inputs=[
+                io.String.Input("first", display_name="第一张", multiline=True),
+                io.String.Input("second", display_name="第二张", multiline=True),
+                io.Int.Input("seed", display_name="首张种子", default=0, min=0,
+                             max=0xffffffffffffffff, control_after_generate=True),
+            ],
+            outputs=[
+                io.String.Output(display_name="正向提示词", is_output_list=True),
+                io.Int.Output(display_name="种子", is_output_list=True),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, first, second, seed):
+        return io.NodeOutput([first, second], [seed, (seed + 1) % (1 << 64)])
+
+
 # A lazy evaluation and its execute call use distinct node classes, but share
 # the same dynamic prompt. Keep each hit alive only until the consumer runs.
 pending = weakref.WeakKeyDictionary()
@@ -31,9 +58,16 @@ def cache_path(graph, node_id):
     fields = dict(encoder["inputs"])
     if slot != 0 or kind not in ("CLIPTextEncode", "MiniMaxH3ImageConditioning", "TextEncodeQwenImage21"):
         return None
-    if "latent" in links and (kind != "MiniMaxH3ImageConditioning" or links["latent"] != [source, 1]):
-        return None
-    clip, slot = fields.pop("clip")
+    if "latent" in links:
+        latent_slot = {"MiniMaxH3ImageConditioning": 1, "TextEncodeQwenImage21": 2}.get(kind)
+        if latent_slot is None or links["latent"] != [source, latent_slot]:
+            return None
+    clip_link = fields.pop("clip")
+    return encoder_cache_path(graph, clip_link, kind, fields, "latent" in links)
+
+
+def encoder_cache_path(graph, clip_link, kind, fields, has_latent=False):
+    clip, slot = clip_link
     loader = graph.get_node(clip)
     args = loader["inputs"]
     if slot != 0 or loader["class_type"] != "CLIPLoader":
@@ -52,7 +86,7 @@ def cache_path(graph, node_id):
     path = Path(folder_paths.get_full_path_or_raise("text_encoders", args["clip_name"])).resolve()
     stat = path.stat()
     stamp = [str(path), stat.st_size, stat.st_mtime_ns, stat.st_ino]
-    key = [1, comfyui_version.__version__, torch.__version__, stamp, args, kind, fields, "latent" in links]
+    key = [1, comfyui_version.__version__, torch.__version__, stamp, args, kind, fields, has_latent]
     name = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
     return Path(folder_paths.get_system_user_directory("finback")) / "prompts" / (name + ".safetensors")
 
@@ -123,7 +157,10 @@ class FinbackPromptCache(io.ComfyNode):
             try:
                 path = cache_path(graph, node_id)
                 if path and path.is_file():
-                    pending.setdefault(graph, {})[node_id] = read_entry(path)
+                    hit = read_entry(path)
+                    if ("latent" in links) != (hit[1] is not None):
+                        raise ValueError("Prompt cache latent does not match the graph")
+                    pending.setdefault(graph, {})[node_id] = hit
                     return []
             except (OSError, ValueError, SafetensorError, RuntimeError) as err:
                 logging.warning("[Finback] Re-encoding prompt after cache read failure: %s", err)
@@ -143,3 +180,82 @@ class FinbackPromptCache(io.ComfyNode):
         except (OSError, ValueError, SafetensorError, RuntimeError) as err:
             logging.warning("[Finback] Skipped prompt cache write: %s", err)
         return io.NodeOutput(conditioning, latent)
+
+
+def pair_entries(graph, node_id):
+    links = graph.get_node(node_id)["inputs"]
+    entries = {}
+    for name in ("first", "second", "negative"):
+        text = links[name]
+        if not isinstance(text, str) or text in entries:
+            continue
+        path = None
+        value = None
+        try:
+            path = encoder_cache_path(graph, links["clip"], "CLIPTextEncode", {"text": text})
+            if path and path.is_file():
+                value, _ = read_entry(path)
+        except (OSError, ValueError, SafetensorError, RuntimeError) as err:
+            logging.warning("[Finback] Re-encoding pair input after cache read failure: %s", err)
+        entries[text] = (path, value)
+    return entries
+
+
+class FinbackCachedPair(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="FinbackCachedPair", display_name="Finback · 双提示本机复用",
+            category="Finback",
+            description="两条正向提示共用一条负向提示。MOSS 原始 CLIPLoader 的静态文本编码保存到本机，换种子或重启可复用。空潜空间批量设为 1。",
+            inputs=[
+                io.Clip.Input("clip", lazy=True),
+                io.String.Input("first", display_name="第一张", multiline=True),
+                io.String.Input("second", display_name="第二张", multiline=True),
+                io.String.Input("negative", display_name="共用负向", multiline=True, default=""),
+                io.Int.Input("seed", display_name="首张种子", default=0, min=0,
+                             max=0xffffffffffffffff, control_after_generate=True),
+            ],
+            outputs=[
+                io.Conditioning.Output(display_name="正向条件", is_output_list=True),
+                io.Conditioning.Output(display_name="负向条件"),
+                io.Int.Output(display_name="种子", is_output_list=True),
+            ],
+            hidden=[io.Hidden.dynprompt, io.Hidden.unique_id],
+        )
+
+    @classmethod
+    def check_lazy_status(cls, first, second, negative, seed, clip=None):
+        if clip is not None:
+            return []
+        graph, node_id = cls.hidden.dynprompt, cls.hidden.unique_id
+        entries = pair_entries(graph, node_id)
+        pending.setdefault(graph, {})[node_id] = entries
+        if any(entries.get(text, (None, None))[1] is None for text in (first, second, negative)):
+            return ["clip"]
+        return []
+
+    @classmethod
+    def execute(cls, first, second, negative, seed, clip=None):
+        from nodes import CLIPTextEncode
+        graph, node_id = cls.hidden.dynprompt, cls.hidden.unique_id
+        entries = pending.get(graph, {}).pop(node_id, None)
+        if entries is None:
+            entries = pair_entries(graph, node_id)
+        encoded = {}
+        hits = 0
+        for text in dict.fromkeys((first, second, negative)):
+            path, value = entries.get(text, (None, None))
+            if value is None:
+                value, = CLIPTextEncode().encode(clip, text)
+                if path:
+                    try:
+                        write_entry(path, value, None)
+                    except (OSError, ValueError, SafetensorError, RuntimeError) as err:
+                        logging.warning("[Finback] Skipped pair cache write: %s", err)
+            else:
+                hits += 1
+            encoded[text] = value
+        logging.info("[Finback] Pair cache hits: %d/%d", hits, len(encoded))
+        return io.NodeOutput([encoded[first], encoded[second]], encoded[negative],
+                             [seed, (seed + 1) % (1 << 64)])

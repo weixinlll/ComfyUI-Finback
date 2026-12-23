@@ -26,6 +26,37 @@ import numpy as np
 from PIL import Image
 
 
+def windows_adapters():
+    """Use CPython's local WMI reader when available, preserving the CIM report shape."""
+    fields = ("Name", "CurrentHorizontalResolution", "CurrentVerticalResolution",
+              "CurrentRefreshRate", "DriverVersion")
+    columns = ",".join(fields)
+    try:
+        import _wmi
+
+        raw = _wmi.exec_query(f"SELECT {columns} FROM Win32_VideoController")
+        adapters = []
+        for record in raw.strip("\0").split("\0\0"):
+            values = dict(pair.split("=", 1) for pair in record.split("\0"))
+            if values.keys() != set(fields) or not values["Name"]:
+                raise ValueError("Incomplete WMI display information")
+            for name in fields[1:4]:
+                values[name] = int(values[name]) if values[name] else None
+            values["DriverVersion"] = values["DriverVersion"] or None
+            adapters.append(values)
+        adapters.sort(key=lambda item: item["Name"].casefold())
+        return adapters[0] if len(adapters) == 1 else adapters
+    except (ImportError, AttributeError, OSError, ValueError):
+        command = (
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8\n"
+            "Get-CimInstance Win32_VideoController | Sort-Object Name | "
+            f"Select-Object {columns} | ConvertTo-Json -Compress"
+        )
+        raw = subprocess.check_output(["powershell.exe", "-NoProfile", "-Command", command],
+                                      timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+        return json.loads(raw)
+
+
 def machine(index):
     """Record the active display adapters, without inferring MUX state from GPU load."""
     data = {"system": platform.system(), "release": platform.release(), "arch": platform.machine()}
@@ -39,16 +70,8 @@ def machine(index):
         if battery:
             data["ac"] = battery.power_plugged
     if platform.system() == "Windows":
-        command = (
-            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8\n"
-            "Get-CimInstance Win32_VideoController | Sort-Object Name | "
-            "Select-Object Name,CurrentHorizontalResolution,CurrentVerticalResolution,CurrentRefreshRate,DriverVersion | "
-            "ConvertTo-Json -Compress"
-        )
         try:
-            raw = subprocess.check_output(["powershell.exe", "-NoProfile", "-Command", command],
-                                          timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
-            data["adapters"] = json.loads(raw)
+            data["adapters"] = windows_adapters()
         except (OSError, subprocess.SubprocessError, ValueError):
             pass
     try:
@@ -708,6 +731,7 @@ def main():
     sampler = find_node(graph, ("KSampler", "FinbackAnimaSampler", "SamplerCustom", "SamplerCustomAdvanced", *fixed_guidance))
     patch = accelerator_node(graph, sampler)
     kind = graph[sampler]["class_type"]
+    plain_sft = kind == "KSampler" and tune_history.moss_sft_25(graph, graph[sampler]["inputs"])
     loader = None
     if args.anima_recipes:
         loader = find_node(graph, "FinbackAnimaLoader")
@@ -715,9 +739,12 @@ def main():
             parser.error("Connect FinbackAnimaLoader to FinbackAccelerator for --anima-recipes")
     if args.protect and (kind != "FinbackAnimaSampler" or any(not 0 <= n <= 10 for n in args.protect)):
         parser.error("--protect requires FinbackAnimaSampler and values between 0 and 10")
-    if kind not in fixed_guidance and args.guidance:
+    if plain_sft and args.guidance:
+        if set(args.guidance) != {"mix32"} or args.steps:
+            parser.error("Plain MOSS SFT supports --guidance mix32 at the original 25 steps")
+    elif kind not in fixed_guidance and args.guidance:
         parser.error("--guidance requires FinbackSD15Sampler or FinbackMossSFTSampler")
-    if {"joint32", "mix32"}.intersection(args.guidance) and kind != "FinbackMossSFTSampler":
+    if not plain_sft and {"joint32", "mix32"}.intersection(args.guidance) and kind != "FinbackMossSFTSampler":
         parser.error("joint32 and mix32 require FinbackMossSFTSampler")
     if kind in fixed_guidance and args.steps:
         parser.error(f"{kind} uses a fixed schedule. Omit --steps.")
@@ -873,6 +900,11 @@ def main():
         if run.get("group_size") is not None:
             candidate[seed_node]["inputs"]["count"] = run["group_size"]
         if run.get("guidance"):
+            if plain_sft:
+                if run["guidance"] != "mix32" or sampling["steps"] != 25:
+                    raise ValueError("Incompatible MOSS SFT schedule")
+                sampling = {k: sampling[k] for k in ("model", "positive", "negative", "latent_image", "seed")}
+                candidate[sampler] = {"class_type": "FinbackMossSFTSampler", "inputs": sampling}
             sampling["mode"] = run["guidance"]
         tile = run["tile"]
         decoder = run.get("decoder", "native")
@@ -967,6 +999,8 @@ def main():
         default_speed = args.prefer == "speed" and not any((
             args.modes, args.reference_mode, args.steps, args.tiles, args.decoders, args.fusion
         ))
+        if default_speed and plain_sft and args.preset == "fast" and not args.guidance:
+            args.guidance = ["mix32"]
         if ((args.prefer == "energy" or default_speed) and not args.reuse and not args.kv_dtypes
                 and kind == "SamplerCustomAdvanced" and cache_kind == "QwenImage21Cache"
                 and schedule == "FinbackQwenSigmas" and initial_steps == 7 and not schedule_node["inputs"].get("edit")

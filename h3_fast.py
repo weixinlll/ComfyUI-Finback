@@ -57,7 +57,7 @@ def store_conditioning(cache, conditioning, encoder, tokenizer):
     if (state.ndim != 3 or state.shape[0] != 1 or state.shape[2] != 5120
             or tags is None or not state.shape[1] or tags.numel() != state.shape[1]
             or not (tags == 1).all()):
-        raise ValueError("请连接 H3 Qwen3-VL 编码的单条纯文本条件，移除参考图和其他条件。")
+        raise ValueError("需要 H3 Qwen3-VL 的纯文本条件，请使用配套工作流")
     data = state.to(device="cpu", dtype=torch.bfloat16).contiguous().view(torch.uint8).numpy().tobytes()
     count = tags.numel()
     payload = struct.pack("<QQQ", state.numel(), count, 0) + data + bytes([1]) * count
@@ -136,7 +136,7 @@ class FinbackH3FastVideo(io.ComfyNode):
             inputs=[io.Conditioning.Input("conditioning"),
                     io.Combo.Input("mode", options=["auto", "6gb"], default="auto",
                                    tooltip="auto 根据空闲内存选择主机预算。6gb 优先节省内存。"),
-                    io.Int.Input("seed", default=0, min=0, max=0xffffffff, control_after_generate=True)],
+                    io.Int.Input("seed", default=20267003, min=0, max=0xffffffff, control_after_generate=True)],
             outputs=[io.Video.Output()],
         )
 
