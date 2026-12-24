@@ -5,6 +5,12 @@
 !/conv16.cu
 !/README.md
 !/METHODS.md
+!/docs/
+/docs/*
+!/docs/images/
+/docs/images/*
+!/docs/images/*.jpg
+!/docs/images/*.png
 !/web/
 /web/*
 !/web/auto.js

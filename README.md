@@ -1,10 +1,30 @@
 # ComfyUI-Finback
 
+![ComfyUI-Finback · 队列入口与视频解码质量对照](docs/images/hero.jpg)
+
 Finback 可以在原工作流排队时自动匹配加速方案，也提供独立的注意力节点和本地调优工具。
 
 Clone into `custom_nodes`, restart ComfyUI, refresh the browser and click **Finback · 关** to enable automatic routing for full queue submissions. Hover over the button for execution details. Approximate sampling and persistent feature caches are opt-in. For manual attention tuning, insert `FinbackAccelerator` before the sampler or guider.
 
 [加速原理与模型接法](METHODS.md) · [注意力实现](attention.py) · [整图调优](tune.py) · [配对比较](compare.py)
+
+## 快速导航
+
+- [选择使用方式](#选择使用方式)
+- [原工作流一键加速](#原工作流一键加速)
+- [可选的本地调优工具](#可选的本地调优工具)
+- [在现有工作流中试用](#在现有工作流中试用)
+- [环境](#环境)
+- [用自己的图跑一次对照](#用自己的图跑一次对照)
+- [验证与限制](#验证与限制)
+
+## 选择使用方式
+
+| 需求 | 入口 | 适合谁 |
+|---|---|---|
+| 保留现有工作流，只加一个开关 | 画布下方 **Finback · 关／开** | 普通 ComfyUI 用户 |
+| 精细控制注意力后端 | `FinbackAccelerator` 节点 | 需要对比 PyTorch／Flash／Sage／INT8 的用户 |
+| 自动选出满足画质、显存与能耗约束的整图配置 | `tune.py`／`quick.py` | 需要基准测试与可复现记录的用户 |
 
 ## 原工作流一键加速
 
@@ -15,6 +35,19 @@ git clone https://github.com/weixinlll/ComfyUI-Finback.git
 ```
 
 打开能正常运行的工作流，点击画布下方的 **Finback · 关** 切到 **开**，照常完整排队。插件只修改提交副本，局部排队保留原图。将鼠标悬停在按钮上查看实际执行、缓存命中或回退情况。需要恢复原版时关闭开关并重新排队。直接调用 API 的客户端可用下方独立调优工具。
+
+```mermaid
+flowchart LR
+    A[原始 API 工作流] --> B{Finback 开关}
+    B -->|关| C[原生队列]
+    B -->|开| D[克隆提交图]
+    D --> E[模型与设备识别]
+    E --> F[候选后端与参数]
+    F --> G[质量/显存/能耗门控]
+    G -->|通过| H[加速执行]
+    G -->|不满足| C
+    H --> I[结果与调优记录]
+```
 
 | 工作流 | 自动路径及适用条件 |
 |---|---|
@@ -84,6 +117,19 @@ git clone https://github.com/weixinlll/ComfyUI-Finback.git
 | `h3_fused`、`h3_fused_split`、`h3_fused_reuse` | 融合 H3 算子，可叠加分批预取或跨步复用 | 混合 NVFP4 视频模型，需 CUDA、Triton 和 Sage |
 
 `auto` 负责注意力选型。步数、权重精度、缓存和解码由对应节点控制。`tune.py` 可以把这些选择放进一次整图实验，输出符合约束的配置。
+
+## 验证与限制
+
+- 自动路由只修改提交副本，不改变保存的画布。
+- 近似采样、持久缓存和低精度候选默认关闭，需要主动开启。
+- 速度与画质取决于模型、设备、ComfyUI 版本、工作流、采样步数和缓存状态；单次结果不能外推为普遍加速。
+- 像素一致只用于同权重、同配置的保真度检查；SSIM／MAE 不等同完整的感知或提示词遵循等价。
+- 不兼容模型、形状、编译失败或 OOM 时应回退原生路径。
+- 持久缓存可能包含提示词或参考图特征，只建议在个人实例使用。
+
+![视频解码质量对照：原图与 TAEH3 轻量解码](docs/images/tae-ship.jpg)
+
+*定性对照示例，不是速度或精确性基准。*
 
 ## 环境
 
