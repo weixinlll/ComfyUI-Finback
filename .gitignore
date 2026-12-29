@@ -1,16 +1,22 @@
-# Keep exported API graphs, local results, weights, caches and media out of Git.
-/*
-!/.gitignore
-!/*.py
-!/conv16.cu
-!/README.md
-!/METHODS.md
-!/docs/
-/docs/*
-!/docs/images/
-/docs/images/*
-!/docs/images/*.jpg
-!/docs/images/*.png
-!/web/
-/web/*
-!/web/auto.js
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# OS & Editor metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Model weights, checkpoints & local media outputs
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.onnx
+*.mp4
+*.mov
+*.webm
