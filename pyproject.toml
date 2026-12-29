@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-finback"
 description = "Zero-dependency, zero-template universal one-click diffusion accelerator for ComfyUI across any device (NVIDIA CUDA, AMD ROCm, Apple MPS, Intel XPU, CPU) and any model (DiT, MMDiT, NextDiT, Video-DiT, SDXL/SD1.5 U-Net, few-step Turbo)."
-version = "2.1.0"
+version = "2.1.1"
 license = { file = "LICENSE" }
 readme = "README.md"
 requires-python = ">=3.10"

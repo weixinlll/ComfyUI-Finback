@@ -40,6 +40,11 @@ COMFY_DIR = Path(r"D:\ComfyUI-aki-v3\ComfyUI")
 if COMFY_DIR.is_dir() and str(COMFY_DIR) not in sys.path:
     sys.path.append(str(COMFY_DIR))
 
+from finback_universal.auto_prompt_hook import (
+    on_prompt_handler,
+    rewrite_prompt_graph_py,
+    set_server_preset,
+)
 from finback_universal.hardware import probe_hardware, triton_available
 from finback_universal.paper1_exact_attn import (
     Paper1ExactAttentionRouter,
@@ -681,6 +686,46 @@ class TestUniversalSuite(unittest.TestCase):
             self.assertIn("stochastic", sess_fast.sched_bypass_reason)
         except ImportError:
             pass
+
+    def test_12_backend_zero_wire_prompt_hook_and_js_idempotency(self):
+        # 1. Pure backend auto-injection when browser was NOT refreshed or API client submits raw workflow
+        raw_prompt = {
+            "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "anima.safetensors"}},
+            "2": {"class_type": "BasicScheduler", "inputs": {"model": ["1", 0], "steps": 24}},
+            "3": {"class_type": "CFGGuider", "inputs": {"model": ["1", 0], "cfg": 3.0}},
+            "4": {"class_type": "FaceDetailer", "inputs": {"model": ["1", 0], "steps": 15}},
+            "5": {"class_type": "UltimateSDUpscale", "inputs": {"model": ["1", 0], "steps": 20}},
+            "6": {"class_type": "ModelSave", "inputs": {"model": ["1", 0], "filename_prefix": "ckpt"}},
+        }
+        set_server_preset("balanced")
+        out_payload = on_prompt_handler({"prompt": copy.deepcopy(raw_prompt)})
+        rewritten = out_payload["prompt"]
+        # One deduplicated FinbackAutoAccelerate injected for CFGGuider + FaceDetailer + UltimateSDUpscale!
+        accel_nodes = [k for k, v in rewritten.items() if v.get("class_type") == "FinbackAutoAccelerate"]
+        self.assertEqual(len(accel_nodes), 1)
+        aid = accel_nodes[0]
+        self.assertEqual(rewritten["3"]["inputs"]["model"], [aid, 0])
+        self.assertEqual(rewritten["4"]["inputs"]["model"], [aid, 0])
+        self.assertEqual(rewritten["5"]["inputs"]["model"], [aid, 0])
+        # BasicScheduler and ModelSave must NEVER be patched!
+        self.assertEqual(rewritten["2"]["inputs"]["model"], ["1", 0])
+        self.assertEqual(rewritten["6"]["inputs"]["model"], ["1", 0])
+
+        # 2. Idempotency: if frontend JS already injected FinbackAutoAccelerate, backend hook adds ZERO nodes
+        out_second = on_prompt_handler({"prompt": copy.deepcopy(rewritten), "extra_data": {"finback_preset": "balanced"}})
+        accel_nodes_2 = [k for k, v in out_second["prompt"].items() if v.get("class_type") == "FinbackAutoAccelerate"]
+        self.assertEqual(len(accel_nodes_2), 1)
+
+        # 3. Respects UI toggle `off` sent via extra_data even when server default is `balanced`
+        out_off = on_prompt_handler({"prompt": copy.deepcopy(raw_prompt), "extra_data": {"finback_preset": "off"}})
+        self.assertEqual(out_off["prompt"], raw_prompt)
+
+        # 4. Runtime idempotency of apply_universal_acceleration
+        mp = MockModelPatcher(FakeAnima(n=8, dim=16))
+        p1, s1 = apply_universal_acceleration(mp, preset="balanced", verbose=False)
+        p2, s2 = apply_universal_acceleration(p1, preset="balanced", verbose=False)
+        self.assertIs(p1, p2)
+        self.assertIs(s1, s2)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,11 @@
 """Finback Universal v2.0 — Zero-Template Acceleration Core (Papers 1, 2, and 3)."""
+from .auto_prompt_hook import (
+    get_server_preset,
+    install_prompt_server_hook,
+    on_prompt_handler,
+    rewrite_prompt_graph_py,
+    set_server_preset,
+)
 from .hardware import (
     HardwareProfile,
     estimate_model_size_bytes,
@@ -66,7 +73,9 @@ __all__ = [
     "compute_endpoint_refresh_moments",
     "discover_block_stacks",
     "estimate_model_size_bytes",
+    "get_server_preset",
     "install_paper1_attention",
+    "install_prompt_server_hook",
     "install_universal_block_reuse",
     "install_universal_cfg_accel",
     "install_universal_schedule_thinning",
@@ -74,11 +83,14 @@ __all__ = [
     "is_cuda_nvidia",
     "is_rocm",
     "non_adjacent_thin_sigmas",
+    "on_prompt_handler",
     "pause_malloc_graph_ctx",
     "probe_hardware",
+    "rewrite_prompt_graph_py",
     "run_triton_online_risk",
     "sample_euler_endpoint_refresh",
     "select_non_adjacent_drops",
+    "set_server_preset",
     "should_offload_history",
     "triton_available",
 ]

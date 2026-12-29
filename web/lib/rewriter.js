@@ -21,7 +21,13 @@ const EXACT_SAMPLER_GUIDER_TYPES = new Set([
     "BasicGuider",
     "DualCFGGuider",
     "PerpNegGuider",
-    "DisableNoise",
+    "UltimateSDUpscale",
+    "UltimateSDUpscaleNoUpscale",
+    "UltimateSDUpscaleCustomSample",
+    "FaceDetailer",
+    "DetailerForEach",
+    "DetailerForEachDebug",
+    "ToBasicPipe",
 ]);
 
 const FINBACK_MODEL_PATCH_TYPES = new Set([
@@ -30,6 +36,7 @@ const FINBACK_MODEL_PATCH_TYPES = new Set([
     "FinbackExactAttention",
     "FinbackBlockReuse",
     "FinbackCFGAccel",
+    "FinbackSigmaThinning",
     "FinbackAutoMoss",
     "FinbackAutoAnima",
     "FinbackCFGSchedule",
@@ -39,13 +46,17 @@ const FINBACK_MODEL_PATCH_TYPES = new Set([
 const NON_CONSUMER_PATTERNS = [
     /loader$/i,
     /lora/i,
-    /scheduler$/i,
+    /scheduler/i,
     /patch/i,
     /compile/i,
     /cache/i,
     /sage/i,
     /sampling/i,
     /^Finback/i,
+    /save/i,
+    /export/i,
+    /merge/i,
+    /extract/i,
 ];
 
 function isLink(value) {
@@ -66,8 +77,8 @@ export function isModelConsumerNode(node) {
     if (NON_CONSUMER_PATTERNS.some((re) => re.test(kind))) {
         return false;
     }
-    // Generic custom sampler / guider support (e.g., KSamplerSelect is excluded because it has no model link)
-    return /(sampler|guider)/i.test(kind);
+    // Generic custom sampler / guider / upscaler / detailer / pipe support
+    return /(sampler|guider|upscale|detailer|inpaint|pipe)/i.test(kind);
 }
 
 function hasUpstreamFinbackNode(graph, startLink) {
@@ -81,12 +92,15 @@ function hasUpstreamFinbackNode(graph, startLink) {
         visited.add(id);
         const node = graph[id];
         if (!node || typeof node !== "object") continue;
-        if (FINBACK_MODEL_PATCH_TYPES.has(node.class_type)) {
+        const ctype = String(node.class_type || "");
+        if (FINBACK_MODEL_PATCH_TYPES.has(ctype) || ctype.startsWith("Finback")) {
             return true;
         }
         const inputs = node.inputs || {};
-        if (isLink(inputs.model)) {
-            stack.push(inputs.model);
+        for (const key of ["model", "unet", "diffusion_model", "basic_pipe", "pipe"]) {
+            if (isLink(inputs[key])) {
+                stack.push(inputs[key]);
+            }
         }
     }
     return false;

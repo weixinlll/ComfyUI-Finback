@@ -23,6 +23,19 @@ function saveMode(modeId) {
     try {
         window.localStorage?.setItem(STORAGE_KEY, modeId);
     } catch (_) {}
+    syncServerPreset(modeId);
+}
+
+function syncServerPreset(modeId) {
+    try {
+        if (typeof api?.fetchApi === "function") {
+            api.fetchApi("/finback/preset", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ preset: modeId }),
+            }).catch(() => {});
+        }
+    } catch (_) {}
 }
 
 function getSettingBool(id, fallback) {
@@ -62,7 +75,7 @@ app.registerExtension({
             "position:fixed",
             "right:min(256px,30vw)",
             "bottom:16px",
-            "z-index:9999",
+            "z-index:99999",
             "padding:7px 14px",
             "border:1px solid rgba(255,255,255,0.32)",
             "border-radius:999px",
@@ -89,6 +102,7 @@ app.registerExtension({
             renderButton();
         };
         renderButton();
+        syncServerPreset(MODES[modeIndex].id);
         document.body.append(button);
 
         api.addEventListener("finback.universal.status", ({ detail }) => {
@@ -109,28 +123,33 @@ app.registerExtension({
         const origQueuePrompt = api.queuePrompt;
         api.queuePrompt = function (number, payload, options) {
             const mode = MODES[modeIndex];
+            if (payload && typeof payload === "object") {
+                payload = {
+                    ...payload,
+                    extra_data: {
+                        ...(payload.extra_data || {}),
+                        finback_preset: mode.id,
+                    },
+                };
+            }
             const rawGraph = payload?.output || payload?.prompt;
             if (mode.id !== "off" && rawGraph && typeof rawGraph === "object") {
-                if (options?.partialExecutionTargets) {
-                    button.title = `${mode.tip}\n局部执行保留原工作流`;
-                } else {
-                    try {
-                        const graph = structuredClone(rawGraph);
-                        const allowVideo = getSettingBool("Finback.Universal.FastVideo", true) && hasBackendNode("FinbackAutoVideo");
-                        const result = rewriteUniversalGraph(graph, {
-                            preset: mode.id,
-                            fast_video: allowVideo,
-                        });
-                        if (result.changed) {
-                            payload = payload?.output
-                                ? { ...payload, output: graph }
-                                : { ...payload, prompt: graph };
-                            lastTelemetry = `已自动加速 ${result.summary}`;
-                            renderButton();
-                        }
-                    } catch (err) {
-                        console.warn("[Finback] Graph rewrite skipped, falling back to original workflow:", err);
+                try {
+                    const graph = structuredClone(rawGraph);
+                    const allowVideo = getSettingBool("Finback.Universal.FastVideo", true) && hasBackendNode("FinbackAutoVideo");
+                    const result = rewriteUniversalGraph(graph, {
+                        preset: mode.id,
+                        fast_video: allowVideo,
+                    });
+                    if (result.changed) {
+                        payload = payload?.output
+                            ? { ...payload, output: graph }
+                            : { ...payload, prompt: graph };
+                        lastTelemetry = `已自动加速 ${result.summary}`;
+                        renderButton();
                     }
+                } catch (err) {
+                    console.warn("[Finback] Graph rewrite skipped, falling back to backend hook:", err);
                 }
             }
             return origQueuePrompt.call(this, number, payload, options);

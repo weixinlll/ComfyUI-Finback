@@ -192,6 +192,10 @@ def apply_universal_acceleration(
     then wires Paper 1 + Paper 2 + Paper 3 cleanly onto a cloned ModelPatcher without mutating
     the input model or requiring any model-specific templates.
     """
+    existing_session = getattr(model_patcher, "model_options", {}).get("finback_session")
+    if isinstance(existing_session, FinbackSessionState) and existing_session.preset == preset:
+        return model_patcher, existing_session
+
     cfg = PRESETS.get(preset, PRESETS["balanced"])
     model_bytes = estimate_model_size_bytes(model_patcher)
     model_dev = infer_model_device(model_patcher)

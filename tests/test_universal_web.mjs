@@ -109,4 +109,29 @@ function clone(obj) {
     assert.equal(res.changed, false);
 }
 
+// 8. Non-*Sampler* terminal consumers (FaceDetailer, UltimateSDUpscale, ToBasicPipe) vs ModelSave/Scheduler exclusion
+{
+    const g = {
+        "1": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: "juggernaut_xl.safetensors" } },
+        "2": { class_type: "AlignYourStepsScheduler", inputs: { model: ["1", 0], steps: 20 } },
+        "3": { class_type: "ModelSave", inputs: { model: ["1", 0], filename_prefix: "out" } },
+        "4": { class_type: "FaceDetailer", inputs: { model: ["1", 0], steps: 15 } },
+        "5": { class_type: "UltimateSDUpscale", inputs: { model: ["1", 0], steps: 20 } },
+        "6": { class_type: "ToBasicPipe", inputs: { model: ["1", 0] } },
+    };
+    const res = rewriteUniversalGraph(g, { preset: "fast" });
+    assert.equal(res.changed, true);
+    assert.equal(res.injectedNodes.length, 1);
+    const aid = res.injectedNodes[0];
+    assert.deepEqual(g["4"].inputs.model, [aid, 0]);
+    assert.deepEqual(g["5"].inputs.model, [aid, 0]);
+    assert.deepEqual(g["6"].inputs.model, [aid, 0]);
+    assert.deepEqual(g["2"].inputs.model, ["1", 0], "Schedulers must never be rewritten");
+    assert.deepEqual(g["3"].inputs.model, ["1", 0], "ModelSave must never be rewritten");
+
+    // Second pass is strictly idempotent (zero double-injection)
+    const res2 = rewriteUniversalGraph(g, { preset: "fast" });
+    assert.equal(res2.changed, false);
+}
+
 console.log("ALL_JS_UNIVERSAL_TESTS_PASSED");
